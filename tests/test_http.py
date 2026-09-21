@@ -6,7 +6,7 @@ import pytest
 
 from conftest import FakeClock, age_cache
 from ffa.cache import DiskCache
-from ffa.http import HttpClient, HttpError, NotFoundError
+from ffa.http import BlockedError, HttpClient, HttpError, NotFoundError
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -232,3 +232,143 @@ def test_a_404_is_not_masked_by_stale_cache(clock: FakeClock, tmp_path: Path) ->
     gone = make_client(Script(httpx.Response(404)), clock, cache_dir=tmp_path)
     with pytest.raises(NotFoundError):
         gone.get_json("/x", ttl=60, stale_if_error=True)
+
+
+# -- bytes, absolute URLs, redirects, guards ---------------------------------------------
+
+
+def test_get_bytes_returns_the_raw_body_and_accepts_absolute_urls(clock: FakeClock) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, content=b"<rss/>")
+
+    client = HttpClient(
+        "",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+        min_interval=0.0,
+    )
+    assert client.get_bytes("https://feeds.example.test/nfl.xml") == b"<rss/>"
+    assert seen == ["https://feeds.example.test/nfl.xml"]
+
+
+def test_relative_paths_still_use_the_base_url(clock: FakeClock) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return ok()
+
+    make_client(handler, clock).get_json("/x")
+    assert seen == ["https://api.example.test/v1/x"]
+
+
+def test_bytes_are_cached_like_json(clock: FakeClock, tmp_path: Path) -> None:
+    script = Script(httpx.Response(200, content=b"one"), httpx.Response(200, content=b"two"))
+    client = make_client(script, clock, cache_dir=tmp_path)
+    assert client.get_bytes("/f", ttl=60) == b"one"
+    assert client.get_bytes("/f", ttl=60) == b"one"
+    assert script.calls == 1
+
+
+def test_request_headers_and_user_agent_are_sent(clock: FakeClock) -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return ok()
+
+    client = HttpClient(
+        "https://api.example.test",
+        user_agent="ffa-test/1.0",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=clock.sleep,
+        min_interval=0.0,
+    )
+    client.get_json("/x", headers={"Accept": "application/vnd.github+json"})
+    assert seen[0].headers["user-agent"] == "ffa-test/1.0"
+    assert seen[0].headers["accept"] == "application/vnd.github+json"
+
+
+def test_redirects_are_not_followed_unless_asked(clock: FakeClock) -> None:
+    script = Script(httpx.Response(302, headers={"location": "https://cdn.example.test/f"}))
+    with pytest.raises(HttpError, match="HTTP 302"):
+        make_client(script, clock).get_bytes("/f")
+    assert script.calls == 1
+
+
+def test_redirects_are_followed_up_to_the_limit(clock: FakeClock) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if request.url.path == "/v1/a":
+            return httpx.Response(302, headers={"location": "/b"})
+        if request.url.path == "/b":
+            return httpx.Response(302, headers={"location": "https://cdn.example.test/c"})
+        return httpx.Response(200, content=b"done")
+
+    client = make_client(handler, clock)
+    assert client.get_bytes("/a", max_redirects=2) == b"done"
+    assert seen == [
+        "https://api.example.test/v1/a",
+        "https://api.example.test/b",
+        "https://cdn.example.test/c",
+    ]
+    with pytest.raises(HttpError, match="HTTP 302"):  # one hop short
+        make_client(handler, clock).get_bytes("/a", max_redirects=1)
+
+
+def test_every_hop_passes_through_the_guard_and_is_throttled(clock: FakeClock) -> None:
+    guarded: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/a":
+            return httpx.Response(302, headers={"location": "/b"})
+        return httpx.Response(200, content=b"ok")
+
+    client = HttpClient(
+        "https://x.test",
+        guard=guarded.append,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+        min_interval=0.5,
+    )
+    client.get_bytes("/a", max_redirects=3)
+    assert guarded == ["https://x.test/a", "https://x.test/b"]
+    assert clock.sleeps == [0.5]
+
+
+def test_a_blocking_guard_stops_the_request_without_retry_or_stale_fallback(
+    clock: FakeClock, tmp_path: Path
+) -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        return httpx.Response(200, content=b"cached-copy")
+
+    allow = {"open": True}
+
+    def guard(url: str) -> None:
+        if not allow["open"]:
+            raise BlockedError("nope", url=url)
+
+    client = HttpClient(
+        "https://x.test",
+        cache=DiskCache(tmp_path),
+        guard=guard,
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+        sleep=clock.sleep,
+        min_interval=0.0,
+    )
+    assert client.get_bytes("/f", ttl=60) == b"cached-copy"
+    age_cache(tmp_path, 3600)
+    allow["open"] = False
+    with pytest.raises(BlockedError):
+        client.get_bytes("/f", ttl=60, stale_if_error=True)  # stale copy must NOT be served
+    assert calls == ["https://x.test/f"]  # and nothing was requested the second time

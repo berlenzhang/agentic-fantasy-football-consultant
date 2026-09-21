@@ -25,6 +25,7 @@ uv run ffa config      # verify what's loaded
 
 ```bash
 uv run ffa roster                            # your roster: slot, position, team, injury
+uv run ffa news                              # last 24h of news about your roster
 uv run ffa sync                              # pull league state from Sleeper
 uv run ffa import-projections --source f.csv # import external consensus projections
 uv run ffa simulate                          # deterministic lineup/matchup simulation
@@ -43,6 +44,23 @@ uv run pytest
 uv run ruff check .
 uv run mypy
 ```
+
+## News
+
+`ffa news` shows what was published in the last 24 hours about players on your roster: injury
+fields from Sleeper, the official NFL injury report, and team, beat-writer, and league-wide RSS
+feeds. Each item names its source, links to it, and shows how confident the player match is.
+
+```bash
+uv run ffa news                         # last 24h
+uv run ffa news --hours 72 --summaries  # wider window, with each item's summary
+uv run ffa news --show-unmatched        # items that could not be tied to a player
+uv run ffa news -v                      # log sources, failures, and unmatched items
+```
+
+Sources and feeds are set in `config/news_feeds.yaml`; add your team's beat writers there.
+The NFL injury report comes from a third-party copy (nflverse), because NFL.com's terms forbid
+scraping: read `docs/news_sources.md` for what was checked and what to decide for yourself.
 
 ## Sleeper and pending trades
 

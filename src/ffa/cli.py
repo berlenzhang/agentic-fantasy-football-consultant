@@ -1,15 +1,22 @@
 """The ``ffa`` command line interface.
 
-Every subcommand is a placeholder: the scaffold defines the surface area, not
-the behaviour. Commands that operate on a league take ``--league-id`` and
-default to every league in ``SLEEPER_LEAGUE_IDS``.
+Some subcommands are still placeholders (they say so when run). Commands that
+operate on a league take ``--league-id`` and default to every league in
+``SLEEPER_LEAGUE_IDS``.
 """
 
+import logging
+from datetime import UTC, datetime
 from typing import Annotated
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import typer
 
 from ffa.config import get_settings
+from ffa.data.feeds_config import ConfigError
+from ffa.data.matching import MIN_CONFIDENCE
+from ffa.data.news_service import NewsService
+from ffa.data.news_view import items_touching, render_news
 from ffa.http import HttpError
 from ffa.sleeper import SleeperClient
 from ffa.sleeper.roster_view import build_roster_view, render_roster
@@ -41,6 +48,15 @@ def _resolve_leagues(league_id: list[str] | None) -> list[str]:
 def sleeper_client(*, refresh: bool = False) -> SleeperClient:
     """The live Sleeper client. A seam so tests can swap in a fixture-backed one."""
     return SleeperClient.from_settings(get_settings(), refresh=refresh)
+
+
+def news_service(*, refresh: bool = False) -> NewsService:
+    """The live news service. A seam so tests can swap in a fixture-backed one."""
+    return NewsService.from_settings(get_settings(), refresh=refresh)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
 
 
 def _todo(command: str, leagues: list[str]) -> None:
@@ -100,6 +116,110 @@ def roster(
         typer.echo(f"error: Sleeper request failed: {exc} ({exc.url})", err=True)
         raise typer.Exit(1) from exc
     if failed:
+        raise typer.Exit(1)
+
+
+@app.command()
+def news(
+    league_id: LeagueOption = None,
+    hours: Annotated[
+        int, typer.Option(min=1, help="Only items published in the last this-many hours.")
+    ] = 24,
+    min_confidence: Annotated[
+        float,
+        typer.Option(min=0.0, max=1.0, help="How sure the player match must be (0 to 1)."),
+    ] = MIN_CONFIDENCE,
+    show_unmatched: Annotated[
+        bool, typer.Option("--show-unmatched", help="List items not tied to any player.")
+    ] = False,
+    summaries: Annotated[
+        bool, typer.Option("--summaries", help="Show each item's summary, as published.")
+    ] = False,
+    refresh: Annotated[
+        bool, typer.Option("--refresh", help="Ignore cached responses and re-fetch.")
+    ] = False,
+    verbose: Annotated[
+        bool, typer.Option("--verbose", "-v", help="Log sources, failures, and unmatched items.")
+    ] = False,
+) -> None:
+    """Show recent news that touches your roster: injuries, reports, and beat coverage."""
+    settings = get_settings()
+    if not settings.sleeper_username:
+        raise typer.BadParameter("SLEEPER_USERNAME is not set.")
+    leagues = _resolve_leagues(league_id)
+    try:
+        tz = ZoneInfo(settings.timezone)
+    except ZoneInfoNotFoundError as exc:
+        raise typer.BadParameter(f"TIMEZONE {settings.timezone!r} is not a valid zone.") from exc
+    logging.basicConfig(
+        level=logging.INFO if verbose else logging.WARNING,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+
+    now = _utcnow()
+    rosters: dict[str, tuple[str, set[str]]] = {}  # league_id -> (heading, rostered player ids)
+    try:
+        with sleeper_client(refresh=refresh) as sleeper:
+            user = sleeper.get_user(settings.sleeper_username)
+            if user is None:
+                typer.echo(
+                    f"error: Sleeper has no user named {settings.sleeper_username!r}.", err=True
+                )
+                raise typer.Exit(1)
+            players = sleeper.get_players()
+            season = int(sleeper.get_nfl_state().season)
+            for lid in leagues:
+                league = sleeper.get_league(lid)
+                mine = next(
+                    (r for r in sleeper.get_rosters(lid) if r.is_owned_by(user.user_id)), None
+                )
+                if mine is None:
+                    typer.echo(f"error: no roster for you in league {lid}.", err=True)
+                    continue
+                me = next(
+                    (m for m in sleeper.get_league_users(lid) if m.user_id == user.user_id), None
+                )
+                team = (
+                    (me.team_name if me else None) or user.display_name or settings.sleeper_username
+                )
+                rosters[lid] = (f"{league.name} [{lid}] · {team}", set(mine.players))
+    except HttpError as exc:
+        typer.echo(f"error: Sleeper request failed: {exc} ({exc.url})", err=True)
+        raise typer.Exit(1) from exc
+    if not rosters:
+        raise typer.Exit(1)
+
+    try:
+        with news_service(refresh=refresh) as service:
+            report = service.collect(
+                players,
+                season=season,
+                roster_ids=set().union(*(ids for _, ids in rosters.values())),
+                now=now,
+                min_confidence=min_confidence,
+            )
+    except ConfigError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+    for heading, ids in rosters.values():
+        window = items_touching(report.items, ids, now=now, hours=hours)
+        typer.echo(f"{heading} · news from the last {hours}h ({len(window)} item(s))")
+        typer.echo(render_news(window, players, tz=tz, summaries=summaries))
+        typer.echo("")
+
+    for name, why in report.sources_failed.items():
+        typer.echo(f"warning: source {name} failed: {why}", err=True)
+    typer.echo(
+        f"sources: {len(report.sources_ok)} ok, {len(report.sources_failed)} failed · "
+        f"{len(report.unmatched)} item(s) not tied to any player"
+        f"{'' if show_unmatched or not report.unmatched else ' (--show-unmatched lists them)'}"
+    )
+    if show_unmatched:
+        for entry in report.unmatched:
+            typer.echo(f"  [{entry.item.source.removeprefix('rss:')}] {entry.item.headline}")
+            typer.echo(f"      why: {entry.reason}")
+    if not report.sources_ok:
         raise typer.Exit(1)
 
 

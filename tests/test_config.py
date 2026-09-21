@@ -41,3 +41,19 @@ def test_blank_env_values_fall_back_to_defaults(
     assert settings.cache_dir == Path.home() / ".cache" / "ffa"
     assert settings.timezone == "America/New_York"
     assert settings.sleeper_username == ""
+
+
+def test_data_dir_defaults_apart_from_the_deletable_cache() -> None:
+    settings = _settings()
+    assert settings.data_dir == Path.home() / ".local" / "share" / "ffa"
+    assert settings.state_db_path == settings.data_dir / "ffa.sqlite"
+    assert settings.data_dir != settings.cache_dir  # deleting the cache must not touch state
+
+
+def test_data_dir_expands_tilde_and_ignores_blank(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _settings(data_dir="~/ffa-state").data_dir == Path.home() / "ffa-state"
+    (tmp_path / ".env").write_text("DATA_DIR=\n")
+    monkeypatch.chdir(tmp_path)
+    assert Settings().data_dir == Path.home() / ".local" / "share" / "ffa"

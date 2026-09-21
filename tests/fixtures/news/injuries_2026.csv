@@ -1,0 +1,11 @@
+season,season_type,game_type,team,week,gsis_id,position,full_name,first_name,last_name,report_primary_injury,report_secondary_injury,report_status,practice_primary_injury,practice_secondary_injury,practice_status
+2026,REG,REG,ARI,1,00-0034381,LB,Josh Sweat,Josh,Sweat,,,,Not injury related - resting player,Knee,Full Participation in Practice
+2026,REG,REG,ARI,1,00-0035859,P,Blake Gillikin,Blake,Gillikin,,,,Groin,,Full Participation in Practice
+2026,REG,REG,ARI,1,00-0039007,CB,Garrett Williams,Garrett,Williams,Achilles,,Out,Achilles,,Limited Participation in Practice
+2026,REG,REG,ARI,2,00-0032954,G,Isaac Seumalo,Isaac,Seumalo,Shoulder,,Questionable,Shoulder,,Limited Participation in Practice
+2026,REG,REG,ARI,2,00-0033890,S,Budda Baker,Bishard,Baker,,,,Not injury related - resting player,,Full Participation in Practice
+2026,REG,REG,ARI,2,00-0037744,TE,Trey McBride,Trey,McBride,,,,Not injury related - resting player,Back,Full Participation in Practice
+2026,REG,REG,ATL,2,00-0039917,QB,Michael Penix Jr.,Michael,Penix,Knee,,Out,Knee,,Full Participation in Practice
+2026,REG,REG,LA,2,00-0031381,WR,Davante Adams,Davante,Adams,,,,Not injury related - resting player,,Full Participation in Practice
+2026,REG,REG,LA,2,00-0039075,WR,Puka Nacua,Puka,Nacua,Hip,,Questionable,Hip,,Did Not Participate In Practice
+2026,REG,REG,NE,2,00-0040734,RB,TreVeyon Henderson,TreVeyon,Henderson,,,,Ankle,,Full Participation in Practice

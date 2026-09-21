@@ -238,6 +238,8 @@ class Player(SleeperModel):
     age: int | None = None
     years_exp: int | None = None
     search_rank: int | None = None
+    gsis_id: str | None = None  # NFL's id; Sleeper fills it in for only ~20% of active players
+    news_updated: int | None = None  # epoch milliseconds Sleeper last updated the player's news
 
     @property
     def display_name(self) -> str:

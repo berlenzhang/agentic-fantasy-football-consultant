@@ -9,8 +9,8 @@ executed by me, by hand. Nothing in this repo should ever try to act on a league
 ```
 src/ffa/
   sleeper/   read-only Sleeper API client
-  data/      external ingest: consensus projections, news, injuries, weather
-  store/     local persistence, keyed by league_id
+  data/      external ingest: news adapters and matching (projections, weather to come)
+  store/     SQLite state (runs, alerts sent, snapshots, recommendations), keyed by league_id
   sim/       deterministic math: scoring, roster rules, lineup legality, simulation
   agents/    agents that interpret information and prioritize
   validate/  guardrails on agent output
@@ -99,6 +99,42 @@ Verified against the live API, not just the docs (`src/ffa/sleeper/`):
 - The transactions `round` path parameter is the NFL week.
 - No endpoint for pending trade proposals has been found. See the README before
   building anything that assumes one exists.
+
+## State store
+
+`ffa.store.StateStore` is durable state in SQLite at `Settings.state_db_path`
+(`DATA_DIR`, default `~/.local/share/ffa/ffa.sqlite`). It is **not** the cache: deleting it
+forgets which alerts were sent, so the next run re-sends them.
+
+- Schema changes are new files in `src/ffa/store/migrations/`, named `NNNN_name.sql`, with
+  no gaps. **Never edit a migration that has been applied anywhere**; the runner refuses
+  it (checksum) and refuses databases written by newer code. There are no downgrades.
+- Every table needs a `NOT NULL league_id` (rule 5). A test inspects the schema and fails
+  if one is missing. Runs are per league: a daily job over three leagues records three runs.
+- Dedupe alerts with `already_sent` / `mark_sent`, using a key that says when two alerts
+  are "the same" (`f"injury:{player_id}:{status}:{week}"`). To claim before sending, call
+  `mark_sent` first and `unmark_sent` if the send fails.
+- `save_recommendation` records an agent's sources and confidence but does not judge them;
+  citation checks belong in `validate/` (rule 4).
+
+## News
+
+`ffa.data` turns injuries and articles into `NewsItem`s (`player_id, source, url, published_at,
+headline, summary, fetched_at`, plus the match confidence). Sources: Sleeper's injury fields, the
+NFL injury report via nflverse, and RSS feeds listed in `config/news_feeds.yaml`.
+
+- A `NewsItem` is the only thing an agent may cite for a news claim (rule 4). Agents do not match
+  names to players; `data/matching.py` does, deterministically.
+- **Check before adding a source.** Read its `robots.txt` and its terms of use, record both in
+  `docs/news_sources.md`, and never fetch a site whose terms forbid it. **nfl.com is off limits**
+  (terms section 1.3 forbids systematic retrieval), robots.txt is only the first check.
+- Fetch web pages and feeds only through a client with `guard=RobotsGate(...).check`, redirects
+  included. A `robots.txt` that cannot be read means "do not fetch".
+- Keep publishers' headlines, summaries, and URLs as published, and always show the source and link.
+- Items the matcher cannot place are logged on `ffa.news.unmatched` and kept in the report; never
+  drop them silently. One failing source must never stop the others (`collect_news` isolates it and
+  reports it as a degraded flag).
+- `ffa news` shows items from the last 24h about your roster; `--show-unmatched` and `-v` show the rest.
 
 ## Tests
 

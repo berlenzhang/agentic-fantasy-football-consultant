@@ -2,8 +2,12 @@
 
 Each call gets a timeout, retry with exponential backoff and jitter, a
 client-side request throttle, and an optional disk cache. Sleeper, projection
-sources, weather, and any other provider should wrap this rather than call
-``httpx`` directly.
+sources, weather, news feeds, and any other provider should wrap this rather than
+call ``httpx`` directly.
+
+Requests can also pass through a ``guard``: a callback run with every URL just
+before it is requested, redirect hops included. The news adapters use it to enforce
+robots.txt. A guard blocks a request by raising :class:`BlockedError`.
 """
 
 import json
@@ -13,7 +17,7 @@ import time
 from collections.abc import Callable, Mapping
 from types import TracebackType
 from typing import Any, Self
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urljoin
 
 import httpx
 
@@ -22,6 +26,7 @@ from ffa.cache import DiskCache
 log = logging.getLogger(__name__)
 
 RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
+REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
 DEFAULT_TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
 
 
@@ -38,12 +43,22 @@ class NotFoundError(HttpError):
     """The server answered 404."""
 
 
-class HttpClient:
-    """Cached, throttled, retrying JSON-over-HTTP GET client for one base URL.
+class BlockedError(HttpError):
+    """A guard refused the request (for example, robots.txt disallows it).
 
-    ``min_interval`` is the smallest gap between two request attempts (retries
-    included), which caps this client's request rate regardless of caller.
-    ``sleep``, ``monotonic``, and ``jitter`` are injectable so tests run instantly.
+    Never retried, and never answered from stale cache.
+    """
+
+
+class HttpClient:
+    """Cached, throttled, retrying HTTP GET client.
+
+    ``base_url`` is prefixed to relative paths; absolute ``http(s)://`` URLs are used
+    as given, so one client can serve many hosts (use ``""`` as the base then).
+    ``min_interval`` is the smallest gap between two request attempts (retries and
+    redirect hops included), which caps this client's request rate regardless of
+    caller. ``sleep``, ``monotonic``, and ``jitter`` are injectable so tests run
+    instantly.
     """
 
     def __init__(
@@ -57,6 +72,8 @@ class HttpClient:
         backoff_base: float = 0.5,
         backoff_max: float = 8.0,
         min_interval: float = 0.5,
+        user_agent: str | None = None,
+        guard: Callable[[str], None] | None = None,
         client: httpx.Client | None = None,
         sleep: Callable[[float], None] = time.sleep,
         monotonic: Callable[[], float] = time.monotonic,
@@ -69,6 +86,8 @@ class HttpClient:
         self._backoff_base = backoff_base
         self._backoff_max = backoff_max
         self._min_interval = min_interval
+        self._user_agent = user_agent
+        self._guard = guard
         self._sleep = sleep
         self._monotonic = monotonic
         self._jitter = jitter
@@ -96,8 +115,10 @@ class HttpClient:
         path: str,
         *,
         params: Mapping[str, str | int] | None = None,
+        headers: Mapping[str, str] | None = None,
         ttl: float | None = None,
         stale_if_error: bool = False,
+        max_redirects: int = 0,
     ) -> Any:
         """GET ``path`` and return the decoded JSON body.
 
@@ -106,42 +127,93 @@ class HttpClient:
         body is served if the network call fails, so a provider outage does not
         take the daily job down for data that changes slowly.
         """
-        url = self._base_url + path
+        return self._get(
+            path,
+            params=params,
+            headers=headers,
+            ttl=ttl,
+            stale_if_error=stale_if_error,
+            max_redirects=max_redirects,
+            decode=json.loads,
+            kind="JSON",
+        )
+
+    def get_bytes(
+        self,
+        path: str,
+        *,
+        params: Mapping[str, str | int] | None = None,
+        headers: Mapping[str, str] | None = None,
+        ttl: float | None = None,
+        stale_if_error: bool = False,
+        max_redirects: int = 0,
+    ) -> bytes:
+        """GET ``path`` and return the raw body (feeds, CSV, robots.txt). Same caching as JSON."""
+        body: bytes = self._get(
+            path,
+            params=params,
+            headers=headers,
+            ttl=ttl,
+            stale_if_error=stale_if_error,
+            max_redirects=max_redirects,
+            decode=lambda raw: raw,
+            kind="bytes",
+        )
+        return body
+
+    def _get(
+        self,
+        path: str,
+        *,
+        params: Mapping[str, str | int] | None,
+        headers: Mapping[str, str] | None,
+        ttl: float | None,
+        stale_if_error: bool,
+        max_redirects: int,
+        decode: Callable[[bytes], Any],
+        kind: str,
+    ) -> Any:
+        url = path if path.startswith(("http://", "https://")) else self._base_url + path
         key = url + ("?" + urlencode(sorted((params or {}).items())) if params else "")
         cached = self._cache.read(key) if self._cache and ttl is not None else None
 
         if cached and not self._refresh and cached[1] <= (ttl or 0):
-            fresh = _decode(cached[0])
+            fresh = _decoded(decode, cached[0])
             if fresh is not _UNDECODABLE:
                 return fresh
 
         try:
-            body = self._fetch(url, params)
-        except NotFoundError:
+            body = self._fetch(url, params, headers, max_redirects)
+        except (NotFoundError, BlockedError):
             raise
         except HttpError:
             if stale_if_error and cached:
-                stale = _decode(cached[0])
+                stale = _decoded(decode, cached[0])
                 if stale is not _UNDECODABLE:
                     log.warning("serving stale cache for %s (age %.0fs)", key, cached[1])
                     return stale
             raise
 
-        parsed = _decode(body)
+        parsed = _decoded(decode, body)
         if parsed is _UNDECODABLE:
-            raise HttpError("response body is not valid JSON", url=url, status_code=200)
+            raise HttpError(f"response body is not valid {kind}", url=url, status_code=200)
         if self._cache and ttl is not None:
             self._cache.write(key, body)
         return parsed
 
-    def _fetch(self, url: str, params: Mapping[str, str | int] | None) -> bytes:
+    def _fetch(
+        self,
+        url: str,
+        params: Mapping[str, str | int] | None,
+        headers: Mapping[str, str] | None,
+        max_redirects: int,
+    ) -> bytes:
         last_problem = "no attempt made"
         last_status: int | None = None
         for attempt in range(1, self._max_attempts + 1):
-            self._throttle()
             retry_after: float | None = None
             try:
-                response = self._client.get(url, params=params)
+                response = self._send(url, params, headers, max_redirects)
             except httpx.TransportError as exc:
                 last_problem, last_status = f"{type(exc).__name__}: {exc}", None
             else:
@@ -172,6 +244,33 @@ class HttpClient:
             status_code=last_status,
         )
 
+    def _send(
+        self,
+        url: str,
+        params: Mapping[str, str | int] | None,
+        headers: Mapping[str, str] | None,
+        max_redirects: int,
+    ) -> httpx.Response:
+        """One attempt: throttle, guard, request, and follow up to ``max_redirects`` hops.
+
+        Redirects are followed by hand so the guard sees every hop's URL.
+        """
+        request_headers = dict(headers or {})
+        if self._user_agent:
+            request_headers.setdefault("User-Agent", self._user_agent)
+        current, current_params = url, params
+        for hop in range(max_redirects + 1):
+            if self._guard:
+                self._guard(current)
+            self._throttle()
+            response = self._client.get(current, params=current_params, headers=request_headers)
+            location = response.headers.get("location")
+            if response.status_code in REDIRECT_STATUS and location and hop < max_redirects:
+                current, current_params = urljoin(current, location), None
+                continue
+            return response
+        raise AssertionError("unreachable")  # pragma: no cover
+
     def _backoff(self, attempt: int, retry_after: float | None) -> float:
         if retry_after is not None:
             return min(retry_after, 60.0)
@@ -191,9 +290,9 @@ class HttpClient:
 _UNDECODABLE = object()
 
 
-def _decode(body: bytes) -> Any:
+def _decoded(decode: Callable[[bytes], Any], body: bytes) -> Any:
     try:
-        return json.loads(body)
+        return decode(body)
     except ValueError:
         return _UNDECODABLE
 

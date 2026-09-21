@@ -16,6 +16,7 @@ from ffa.http import HttpClient
 from ffa.sleeper import SleeperClient
 
 FIXTURES = Path(__file__).parent / "fixtures" / "sleeper"
+NEWS_FIXTURES = Path(__file__).parent / "fixtures" / "news"
 LEAGUE_ID = "289646328504385536"
 MANAGER1_ID = "000000000000000001"
 
@@ -28,6 +29,7 @@ SETTINGS_ENV = [
     "EMAIL_TO",
     "TIMEZONE",
     "CACHE_DIR",
+    "DATA_DIR",
 ]
 
 
@@ -140,3 +142,81 @@ def age_cache(directory: Path, seconds: float) -> None:
     then = time.time() - seconds
     for entry in directory.glob("*.bin"):
         os.utime(entry, (then, then))
+
+
+# -- news ------------------------------------------------------------------------------------
+
+ESPN_FEED = "https://www.espn.com/espn/rss/nfl/news"
+NINERS_FEED = "https://www.ninersnation.com/rss/index.xml"
+RELEASE_API = "https://api.github.com/repos/nflverse/nflverse-data/releases/tags/injuries"
+ASSET_API = "https://api.github.com/repos/nflverse/nflverse-data/releases/assets/578375217"
+SIGNED_CSV = "https://release-assets.githubusercontent.com/signed/injuries_2026.csv?sig=abc123"
+
+
+class NewsServer:
+    """Stands in for every host the news adapters talk to, serving recorded fixtures by URL.
+
+    Unknown URLs answer 404, as most robots.txt files (and dead feeds) do. Add or replace
+    routes with :meth:`route`.
+    """
+
+    def __init__(self) -> None:
+        self.requests: list[httpx.Request] = []
+        self.routes: dict[str, httpx.Response] = {}
+        self.fixtures = {
+            ESPN_FEED: "espn_nfl.xml",
+            NINERS_FEED: "niners_nation.xml",
+        }
+        self.route(ESPN_FEED, (NEWS_FIXTURES / "espn_nfl.xml").read_bytes())
+        self.route(NINERS_FEED, (NEWS_FIXTURES / "niners_nation.xml").read_bytes())
+        self.route(RELEASE_API, (NEWS_FIXTURES / "github_release_injuries.json").read_bytes())
+        self.routes[ASSET_API] = httpx.Response(302, headers={"location": SIGNED_CSV})
+        self.route(SIGNED_CSV, (NEWS_FIXTURES / "injuries_2026.csv").read_bytes())
+
+    def route(self, url: str, body: bytes | str, status: int = 200) -> None:
+        content = body.encode() if isinstance(body, str) else body
+        self.routes[url] = httpx.Response(status, content=content)
+
+    def redirect(self, url: str, to: str) -> None:
+        self.routes[url] = httpx.Response(302, headers={"location": to})
+
+    def fail(self, url: str, status: int = 503) -> None:
+        self.routes[url] = httpx.Response(status)
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        found = self.routes.get(str(request.url))
+        if found is None:
+            return httpx.Response(404, text="null")
+        return httpx.Response(found.status_code, content=found.content, headers=dict(found.headers))
+
+    @property
+    def urls(self) -> list[str]:
+        return [str(r.url) for r in self.requests]
+
+
+@pytest.fixture
+def news_server() -> NewsServer:
+    return NewsServer()
+
+
+@pytest.fixture
+def news_http_factory(news_server: NewsServer, clock: FakeClock) -> Callable[..., HttpClient]:
+    """Build an HttpClient over the news fixture server (instant sleeps, no throttle delay)."""
+
+    def build(
+        *, guard: Callable[[str], None] | None = None, cache_dir: Path | None = None
+    ) -> HttpClient:
+        return HttpClient(
+            "",
+            cache=DiskCache(cache_dir) if cache_dir else None,
+            guard=guard,
+            user_agent="ffa-news/test",
+            client=httpx.Client(transport=httpx.MockTransport(news_server)),
+            sleep=clock.sleep,
+            monotonic=clock.monotonic,
+            max_attempts=2,
+            min_interval=0.0,
+        )
+
+    return build

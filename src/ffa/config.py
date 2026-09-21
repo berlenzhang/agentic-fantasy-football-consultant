@@ -38,10 +38,23 @@ class Settings(BaseSettings):
     # Where HTTP response caches live; safe to delete at any time.
     cache_dir: Path = Field(default_factory=lambda: Path.home() / ".cache" / "ffa")
 
-    @field_validator("cache_dir")
+    # The YAML file choosing news sources and RSS feeds (see config/news_feeds.yaml).
+    news_feeds_file: Path = Field(
+        default_factory=lambda: Path(__file__).resolve().parents[2] / "config" / "news_feeds.yaml"
+    )
+
+    # Where durable state lives (the SQLite store). Unlike the cache this is NOT safe
+    # to delete: it remembers which alerts were sent and what each run did.
+    data_dir: Path = Field(default_factory=lambda: Path.home() / ".local" / "share" / "ffa")
+
+    @field_validator("cache_dir", "data_dir", "news_feeds_file")
     @classmethod
     def _expand_home(cls, value: Path) -> Path:
         return value.expanduser()
+
+    @property
+    def state_db_path(self) -> Path:
+        return self.data_dir / "ffa.sqlite"
 
     @property
     def league_ids(self) -> list[str]:

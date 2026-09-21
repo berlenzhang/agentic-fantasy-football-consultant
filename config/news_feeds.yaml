@@ -1,0 +1,76 @@
+# News sources for `ffa news`.
+#
+# Every feed URL is checked against the site's robots.txt before each request, and a feed
+# that robots.txt disallows is skipped with a warning. Headlines, summaries, and links are
+# shown exactly as published, with the source named. Some publishers (ESPN, for one)
+# require that; review a site's terms before adding it.
+#
+# After editing, `uv run ffa news -v` shows which sources worked and which items could not
+# be tied to a player.
+
+sources:
+  # Injury fields from Sleeper's own player data. No extra request; up to a day old.
+  sleeper_injuries: true
+
+  # Weekly injury-report data (game status, practice status) published by the nflverse
+  # project under CC-BY-4.0. NFL.com's own terms forbid scraping its site, and where nflverse
+  # gets its data is not documented. See docs/news_sources.md. Set to false if that is not
+  # acceptable to you.
+  nflverse_injuries: true
+
+# kind: national | team | beat
+#   national  league-wide feeds.
+#   team      a team's own site or fan blog.
+#   beat      a reporter or outlet covering one team.
+# A team or beat feed needs `team` (an NFL code such as KC, SF, LAR). The matcher uses it
+# as context, so a bare "Kelce" in a Chiefs feed is understood.
+# Set `enabled: false` to keep a feed listed without fetching it.
+feeds:
+  - name: ESPN NFL
+    url: https://www.espn.com/espn/rss/nfl/news
+    kind: national
+
+  - name: CBS Sports NFL
+    url: https://www.cbssports.com/rss/headlines/nfl/
+    kind: national
+
+  - name: Yahoo Sports NFL
+    url: https://sports.yahoo.com/nfl/rss/
+    kind: national
+
+  - name: Pro Football Talk
+    url: https://www.nbcsports.com/profootballtalk.rss
+    kind: national
+
+  - name: RotoBaller
+    url: https://www.rotoballer.com/feed
+    kind: national
+
+  # Team feeds. These four are examples that were checked to work; keep the teams you
+  # have players from and add your own.
+  - name: Chiefs.com
+    url: https://www.chiefs.com/rss/news
+    kind: team
+    team: KC
+
+  - name: Arrowhead Pride
+    url: https://www.arrowheadpride.com/rss/index.xml
+    kind: team
+    team: KC
+
+  - name: Bleeding Green Nation
+    url: https://www.bleedinggreennation.com/rss/index.xml
+    kind: team
+    team: PHI
+
+  - name: Niners Nation
+    url: https://www.ninersnation.com/rss/index.xml
+    kind: team
+    team: SF
+
+  # Beat writers: add the feed of a reporter or outlet you trust, for example
+  #
+  # - name: Example Beat Writer
+  #   url: https://example.com/author/beat-writer/feed
+  #   kind: beat
+  #   team: KC

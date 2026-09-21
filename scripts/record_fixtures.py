@@ -43,6 +43,8 @@ PLAYER_KEYS = [
     "age",
     "years_exp",
     "search_rank",
+    "gsis_id",
+    "news_updated",
 ]
 LEAGUE_KEYS = [
     "league_id",

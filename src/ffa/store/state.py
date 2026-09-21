@@ -1,0 +1,447 @@
+"""The SQLite state store: what ffa remembers between runs.
+
+Every table is keyed by ``league_id`` (CLAUDE.md rule 5), and every league-scoped
+method takes ``league_id`` explicitly. There is no "current league".
+
+This is durable state, not a cache: it remembers which alerts were already sent and
+what each run did, so it lives in ``Settings.data_dir`` and must not be deleted casually.
+
+Errors: :class:`StoreError` for misuse (unknown or already-finished run), ``ValueError``
+for bad arguments, and the raw ``sqlite3.IntegrityError`` when a constraint rejects a
+write (for example, a roster snapshot for a league that was never stored).
+
+One store belongs to one thread; open another for a second thread or process.
+"""
+
+import json
+import sqlite3
+import uuid
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from types import TracebackType
+from typing import Any, Literal, Self
+
+from ffa.config import Settings
+from ffa.sleeper.models import League, Roster
+from ffa.store.migrations import Migration, migrate
+
+RunStatus = Literal["running", "success", "degraded", "failed"]
+_FINISHED_STATUSES: frozenset[str] = frozenset({"success", "degraded", "failed"})
+
+
+class StoreError(Exception):
+    """The store was used incorrectly (unknown run, run already finished, ...)."""
+
+
+@dataclass(frozen=True)
+class RosterSnapshot:
+    league_id: str
+    roster_id: int
+    season: str | None
+    week: int | None
+    captured_at: datetime
+    roster: Roster
+
+
+@dataclass(frozen=True)
+class Run:
+    run_id: str
+    league_id: str
+    job_type: str
+    started: datetime
+    finished: datetime | None
+    status: RunStatus
+    degraded_flags: tuple[str, ...]
+    tokens: int
+    cost_usd: float
+
+
+@dataclass(frozen=True)
+class Recommendation:
+    recommendation_id: int
+    league_id: str
+    run_id: str
+    agent: str
+    payload: Any
+    sources: tuple[str, ...]
+    confidence: float | None
+    created_at: datetime
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(UTC).isoformat(timespec="microseconds")
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+
+class StateStore:
+    """A migrated SQLite database with typed helpers for ffa's state."""
+
+    def __init__(
+        self,
+        path: str | Path = ":memory:",
+        *,
+        now: Callable[[], datetime] = _utcnow,
+        migrations: Sequence[Migration] | None = None,
+    ) -> None:
+        on_disk = str(path) != ":memory:"
+        if on_disk:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._now = now
+        # isolation_level=None: autocommit, so transactions are the explicit ones below.
+        self._conn = sqlite3.connect(str(path), isolation_level=None, timeout=5.0)
+        self._conn.row_factory = sqlite3.Row
+        try:
+            self._conn.execute("PRAGMA foreign_keys = ON")  # off by default in SQLite
+            if on_disk:
+                self._conn.execute("PRAGMA journal_mode = WAL")
+            migrate(self._conn, migrations)
+        except BaseException:
+            self._conn.close()
+            raise
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> Self:
+        return cls(settings.state_db_path)
+
+    @property
+    def connection(self) -> sqlite3.Connection:
+        """The underlying connection, for introspection and tests. Prefer the helpers."""
+        return self._conn
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        self._conn.execute("COMMIT")
+
+    # -- leagues ---------------------------------------------------------------
+
+    def upsert_league(self, league: League) -> None:
+        """Insert or refresh a league. ``first_seen_at`` is kept from the first insert."""
+        stamp = _iso(self._now())
+        self._conn.execute(
+            "INSERT INTO leagues (league_id, name, season, status, payload, first_seen_at,"
+            " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)"
+            " ON CONFLICT (league_id) DO UPDATE SET name = excluded.name,"
+            " season = excluded.season, status = excluded.status, payload = excluded.payload,"
+            " updated_at = excluded.updated_at",
+            (
+                league.league_id,
+                league.name,
+                league.season,
+                league.status,
+                league.model_dump_json(),
+                stamp,
+                stamp,
+            ),
+        )
+
+    def get_league(self, league_id: str) -> League | None:
+        row = self._conn.execute(
+            "SELECT payload FROM leagues WHERE league_id = ?", (league_id,)
+        ).fetchone()
+        return None if row is None else League.model_validate_json(row["payload"])
+
+    def list_league_ids(self) -> list[str]:
+        return [
+            r["league_id"] for r in self._conn.execute("SELECT league_id FROM leagues ORDER BY 1")
+        ]
+
+    # -- roster snapshots ------------------------------------------------------
+
+    def save_roster_snapshots(
+        self,
+        league_id: str,
+        rosters: Sequence[Roster],
+        *,
+        season: str | None = None,
+        week: int | None = None,
+    ) -> int:
+        """Store one snapshot per roster, all with the same capture time. Returns the count.
+
+        The league must already be stored (:meth:`upsert_league`). Every roster must
+        belong to ``league_id``; a mismatch is refused so leagues cannot be mixed up.
+        """
+        for roster in rosters:
+            if roster.league_id != league_id:
+                raise ValueError(
+                    f"roster {roster.roster_id} belongs to league {roster.league_id}, "
+                    f"not {league_id}"
+                )
+        stamp = _iso(self._now())
+        with self._transaction():
+            for roster in rosters:
+                self._conn.execute(
+                    "INSERT INTO roster_snapshots (league_id, roster_id, owner_id, season, week,"
+                    " captured_at, payload) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        league_id,
+                        roster.roster_id,
+                        roster.owner_id,
+                        season,
+                        week,
+                        stamp,
+                        roster.model_dump_json(),
+                    ),
+                )
+        return len(rosters)
+
+    def latest_roster_snapshot(self, league_id: str, roster_id: int) -> RosterSnapshot | None:
+        history = self.roster_history(league_id, roster_id, limit=1)
+        return history[0] if history else None
+
+    def latest_roster_snapshots(self, league_id: str) -> list[RosterSnapshot]:
+        """The most recent snapshot of every roster in the league, by roster id."""
+        rows = self._conn.execute(
+            "SELECT * FROM roster_snapshots WHERE snapshot_id IN"
+            " (SELECT MAX(snapshot_id) FROM roster_snapshots WHERE league_id = ?"
+            "  GROUP BY roster_id) ORDER BY roster_id",
+            (league_id,),
+        )
+        return [_snapshot(row) for row in rows]
+
+    def roster_history(
+        self, league_id: str, roster_id: int, *, limit: int = 30
+    ) -> list[RosterSnapshot]:
+        """Snapshots of one roster, newest first (by save order, not by clock)."""
+        rows = self._conn.execute(
+            "SELECT * FROM roster_snapshots WHERE league_id = ? AND roster_id = ?"
+            " ORDER BY snapshot_id DESC LIMIT ?",
+            (league_id, roster_id, limit),
+        )
+        return [_snapshot(row) for row in rows]
+
+    # -- alerts (deduplication) --------------------------------------------------
+
+    def already_sent(self, league_id: str, dedupe_key: str, channel: str | None = None) -> bool:
+        """Has this alert gone out? ``channel=None`` means on any channel.
+
+        Deduplication is entirely by key, so build keys that say when an alert is
+        "the same", e.g. ``f"injury:{player_id}:{status}:{week}"``. The same key on
+        another league or channel is a different alert.
+        """
+        if channel is None:
+            row = self._conn.execute(
+                "SELECT 1 FROM alerts_sent WHERE league_id = ? AND dedupe_key = ?",
+                (league_id, dedupe_key),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT 1 FROM alerts_sent WHERE league_id = ? AND dedupe_key = ? AND channel = ?",
+                (league_id, dedupe_key, channel),
+            ).fetchone()
+        return row is not None
+
+    def mark_sent(self, league_id: str, dedupe_key: str, channel: str) -> bool:
+        """Record an alert as sent. True if newly recorded, False if it already was.
+
+        The check-and-insert is one atomic statement, so two processes cannot both
+        win. To claim before sending, call this first and :meth:`unmark_sent` if the
+        send then fails.
+        """
+        cursor = self._conn.execute(
+            "INSERT INTO alerts_sent (league_id, dedupe_key, channel, sent_at)"
+            " VALUES (?, ?, ?, ?) ON CONFLICT (league_id, dedupe_key, channel) DO NOTHING",
+            (league_id, dedupe_key, channel, _iso(self._now())),
+        )
+        return cursor.rowcount == 1
+
+    def unmark_sent(self, league_id: str, dedupe_key: str, channel: str) -> bool:
+        """Undo :meth:`mark_sent`, e.g. after a failed send. True if a record was removed."""
+        cursor = self._conn.execute(
+            "DELETE FROM alerts_sent WHERE league_id = ? AND dedupe_key = ? AND channel = ?",
+            (league_id, dedupe_key, channel),
+        )
+        return cursor.rowcount == 1
+
+    # -- runs ----------------------------------------------------------------------
+
+    def start_run(self, league_id: str, job_type: str) -> str:
+        """Open a run for one league and return its id. Status starts as ``running``."""
+        run_id = uuid.uuid4().hex
+        self._conn.execute(
+            "INSERT INTO runs (run_id, league_id, job_type, started, status)"
+            " VALUES (?, ?, ?, ?, 'running')",
+            (run_id, league_id, job_type, _iso(self._now())),
+        )
+        return run_id
+
+    def record_usage(self, run_id: str, *, tokens: int = 0, cost_usd: float = 0.0) -> None:
+        """Add LLM usage to a run that is still open. Totals accumulate across calls."""
+        if tokens < 0 or cost_usd < 0:
+            raise ValueError("usage cannot be negative")
+        cursor = self._conn.execute(
+            "UPDATE runs SET tokens = tokens + ?, cost_usd = cost_usd + ?"
+            " WHERE run_id = ? AND finished IS NULL",
+            (tokens, cost_usd, run_id),
+        )
+        if cursor.rowcount == 0:
+            raise StoreError(f"run {run_id} is unknown or already finished")
+
+    def finish_run(
+        self,
+        run_id: str,
+        *,
+        status: RunStatus | None = None,
+        degraded_flags: Sequence[str] = (),
+    ) -> None:
+        """Close a run. Without an explicit status: ``degraded`` if flags, else ``success``.
+
+        ``degraded_flags`` name what ran without its usual inputs (for example
+        ``"news_unavailable"``), and are kept in the order given, without repeats.
+        """
+        flags = list(dict.fromkeys(degraded_flags))
+        if status is None:
+            status = "degraded" if flags else "success"
+        if status not in _FINISHED_STATUSES:
+            raise ValueError(f"cannot finish a run with status {status!r}")
+        cursor = self._conn.execute(
+            "UPDATE runs SET finished = ?, status = ?, degraded_flags = ?"
+            " WHERE run_id = ? AND finished IS NULL",
+            (_iso(self._now()), status, _json(flags), run_id),
+        )
+        if cursor.rowcount == 0:
+            raise StoreError(f"run {run_id} is unknown or already finished")
+
+    def get_run(self, run_id: str) -> Run | None:
+        row = self._conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        return None if row is None else _run(row)
+
+    def recent_runs(
+        self, league_id: str, *, job_type: str | None = None, limit: int = 20
+    ) -> list[Run]:
+        """A league's runs, newest first, optionally of one job type."""
+        query = "SELECT * FROM runs WHERE league_id = ?"
+        args: list[Any] = [league_id]
+        if job_type is not None:
+            query += " AND job_type = ?"
+            args.append(job_type)
+        query += " ORDER BY started DESC, rowid DESC LIMIT ?"
+        args.append(limit)
+        return [_run(row) for row in self._conn.execute(query, args)]
+
+    def latest_run(self, league_id: str, job_type: str | None = None) -> Run | None:
+        runs = self.recent_runs(league_id, job_type=job_type, limit=1)
+        return runs[0] if runs else None
+
+    # -- recommendations -------------------------------------------------------------
+
+    def save_recommendation(
+        self,
+        *,
+        league_id: str,
+        run_id: str,
+        agent: str,
+        payload: Any,
+        sources: Sequence[str],
+        confidence: float | None = None,
+    ) -> int:
+        """Store one agent's output for a run and return its id.
+
+        ``payload`` is anything JSON-serializable. ``sources`` are the citations the
+        agent gave (rule 4); this layer records them but does not judge them, which
+        is ``validate/``'s job. ``confidence`` is 0 to 1, or None when not applicable.
+        The run must belong to ``league_id``, or the write is rejected.
+        """
+        if confidence is not None and not 0.0 <= confidence <= 1.0:
+            raise ValueError(f"confidence must be between 0 and 1, got {confidence}")
+        cursor = self._conn.execute(
+            "INSERT INTO recommendations (league_id, run_id, agent, payload, sources,"
+            " confidence, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                league_id,
+                run_id,
+                agent,
+                _json(payload),
+                _json(list(sources)),
+                confidence,
+                _iso(self._now()),
+            ),
+        )
+        assert cursor.lastrowid is not None
+        return cursor.lastrowid
+
+    def recommendations_for_run(self, run_id: str) -> list[Recommendation]:
+        rows = self._conn.execute(
+            "SELECT * FROM recommendations WHERE run_id = ? ORDER BY recommendation_id", (run_id,)
+        )
+        return [_recommendation(row) for row in rows]
+
+    def latest_recommendations(
+        self, league_id: str, *, agent: str | None = None, limit: int = 20
+    ) -> list[Recommendation]:
+        """A league's most recent recommendations, newest first, optionally from one agent."""
+        query = "SELECT * FROM recommendations WHERE league_id = ?"
+        args: list[Any] = [league_id]
+        if agent is not None:
+            query += " AND agent = ?"
+            args.append(agent)
+        query += " ORDER BY recommendation_id DESC LIMIT ?"
+        args.append(limit)
+        return [_recommendation(row) for row in self._conn.execute(query, args)]
+
+
+def _snapshot(row: sqlite3.Row) -> RosterSnapshot:
+    return RosterSnapshot(
+        league_id=row["league_id"],
+        roster_id=row["roster_id"],
+        season=row["season"],
+        week=row["week"],
+        captured_at=datetime.fromisoformat(row["captured_at"]),
+        roster=Roster.model_validate_json(row["payload"]),
+    )
+
+
+def _run(row: sqlite3.Row) -> Run:
+    return Run(
+        run_id=row["run_id"],
+        league_id=row["league_id"],
+        job_type=row["job_type"],
+        started=datetime.fromisoformat(row["started"]),
+        finished=datetime.fromisoformat(row["finished"]) if row["finished"] else None,
+        status=row["status"],
+        degraded_flags=tuple(json.loads(row["degraded_flags"])),
+        tokens=row["tokens"],
+        cost_usd=row["cost_usd"],
+    )
+
+
+def _recommendation(row: sqlite3.Row) -> Recommendation:
+    return Recommendation(
+        recommendation_id=row["recommendation_id"],
+        league_id=row["league_id"],
+        run_id=row["run_id"],
+        agent=row["agent"],
+        payload=json.loads(row["payload"]),
+        sources=tuple(json.loads(row["sources"])),
+        confidence=row["confidence"],
+        created_at=datetime.fromisoformat(row["created_at"]),
+    )

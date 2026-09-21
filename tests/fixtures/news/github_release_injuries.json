@@ -1,0 +1,12 @@
+{
+ "assets": [
+  {
+   "id": 578375217,
+   "name": "injuries_2026.csv",
+   "size": 49524,
+   "updated_at": "2026-09-21T06:01:13Z",
+   "url": "https://api.github.com/repos/nflverse/nflverse-data/releases/assets/578375217"
+  }
+ ],
+ "tag_name": "injuries"
+}

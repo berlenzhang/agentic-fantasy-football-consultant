@@ -1,0 +1,95 @@
+# News sources: what we use, and why
+
+Checked on 2026-09-21. This records what was verified, not legal advice. Terms change:
+re-check a source before relying on it, and add a row here when you add one.
+
+Every web request the news adapters make (feeds, the injury file, redirect hops) is
+checked against that host's `robots.txt` first; see `src/ffa/data/robots.py`. A site with
+no `robots.txt` (404) is treated as allowing everything. One that cannot be reached is
+treated as disallowing everything, so the source is skipped rather than fetched.
+
+| Source | Used | Access | Notes |
+|---|---|---|---|
+| Sleeper player injury fields | yes | Sleeper's documented API (the daily `/players/nfl` pull) | Up to a day old. Sparse: `injury_notes` on about 15% of injured players. |
+| NFL.com injury report | **no** | none | Terms forbid it; see below. |
+| NFL injury report via nflverse | yes, switchable | GitHub REST API | A third party's republication; see below. |
+| RSS feeds in `config/news_feeds.yaml` | yes | the feed URLs | Verified working 2026-09-21. |
+
+## The official NFL injury report
+
+**nfl.com cannot be scraped.** `https://www.nfl.com/robots.txt` does not disallow
+`/injuries`, but the terms of use (last updated May 16, 2024) do:
+
+> 1.3 Permitted Uses. You may use the Services solely for your own individual non-commercial
+> and informational purposes only. [...] Systematic retrieval of data or other content from
+> the Services, whether to create or compile, directly or indirectly, a collection,
+> compilation, database, or directory, is prohibited absent our express prior written consent.
+
+A daily job that pulls the page into our own records is exactly that, even for personal use.
+(Section 11(f) separately bars bots that collect information "for any commercial purpose".)
+Reliability is a second problem: the page is server-rendered HTML with the report in a table and
+no embedded JSON (network calls were not inspected), so a scraper would depend on the markup
+staying put.
+
+**What we use instead: nflverse.** The [nflverse-data](https://github.com/nflverse/nflverse-data)
+project publishes weekly injury data as `injuries_<season>.csv`. Its fields (game status, practice
+status, injuries) match the NFL's official injury report. The repository declares CC-BY-4.0; the file
+was last refreshed on 2026-09-21 06:01 UTC and covers the 2026 season. What to know:
+
+- **Provenance is not documented.** nflreadr's documentation says only "Data collected from an API for
+  weekly injury report data"; it does not name the API or say what rights apply. The CC-BY license is
+  nflverse's and cannot grant rights the NFL has not given. We could not confirm where the data
+  originates or that the NFL consents. That is a judgement call for you. Set
+  `sources.nflverse_injuries: false` in the YAML to turn it off.
+- **Route.** GitHub's `robots.txt` has `Disallow: /*/download`, which covers the release-download URL
+  every nflverse client uses, so we do not use it. We use GitHub's REST API instead
+  (`/repos/nflverse/nflverse-data/releases/...`), which is a documented interface and has no
+  `robots.txt`. The API answers with a redirect to a signed URL on
+  `release-assets.githubusercontent.com` (also no `robots.txt`); it is followed and checked hop by hop,
+  and never stored. Unauthenticated API use is limited to 60 requests an hour; a run makes at most 2.
+- **Timing.** The file has no per-row timestamps, so items are dated by the file's last refresh
+  (the release asset's `updated_at`). nflverse does not document a refresh schedule; the only
+  observation is one refresh at 06:01 UTC on 2026-09-21. Treat a change made late in a day as possibly
+  missing until the next refresh, and use the RSS feeds for anything faster.
+- **Coverage.** Only the newest week in the file is used, and only QB, RB, WR, TE, and K.
+  Rows carry the NFL's `gsis_id`, but Sleeper fills that in for only about 20% of active players,
+  so most rows are matched by name and team (`LA` is normalized to `LAR`; `Jr.` suffixes are ignored).
+
+**Alternatives not built.** A licensed data API (for example Sportradar, SportsDataIO, or
+MySportsFeeds) would have clear provenance. Their current terms and pricing were not checked.
+ESPN's unofficial JSON endpoints were not used: they are undocumented and their terms are unclear.
+
+## RSS feeds
+
+Feeds exist to be read by other programs, but publishers still set conditions.
+
+**ESPN** (`https://www.espn.com/espn/news/story?page=rssinfo`) says, among other things:
+
+> You may not incorporate advertising into any ESPN RSS content. You may not modify any content
+> provided in the feed, including but not limited to story headlines, story summaries, or URLs.
+
+and, for displaying a feed, that you must link to the article using the URLs in the feed and
+indicate that the content came from ESPN. The page does not distinguish personal from commercial
+use. So headlines, summaries, and URLs are kept as published (only markup and character entities
+are cleaned), every item shows its source, and every item links back.
+
+The other publishers' terms were **not individually reviewed**. Their feeds are checked against
+`robots.txt` at run time, and summaries are not trimmed or rewritten. Review a site's terms before you
+add its feed, and remove any you are not comfortable with.
+
+Known feed quirks handled in `src/ffa/data/rss.py`:
+
+- ESPN's feed labels its times "EST" during daylight time, so they read an hour late, and its newest
+  item can be dated in the future. Future dates are clamped to the fetch time.
+- Some feeds double-encode punctuation (`49ers&#8217;`); the entities are decoded.
+- A site that answers with an HTML page instead of a feed (maintenance, login) is reported as a failed
+  source, not as an empty one.
+
+## Player matching
+
+`src/ffa/data/matching.py` is deterministic string matching with a confidence score
+(default cut-off 0.60, `--min-confidence` to change). Items it cannot place are logged on
+`ffa.news.unmatched` and listed with `ffa news --show-unmatched`. Known limits: a sentence-initial
+capitalized word that is also a surname (for example "All") can match a player when his team is named;
+and an item about a player only through an opposing team's name scores near the cut-off.
+`injury_status` values are shown as Sleeper gives them; the meaning of `NA` is not documented.
