@@ -4,8 +4,9 @@
 """
 
 from functools import lru_cache
+from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +21,8 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        # A blank `KEY=` line in .env (as in .env.example) means "use the default".
+        env_ignore_empty=True,
     )
 
     sleeper_username: str = ""
@@ -31,6 +34,14 @@ class Settings(BaseSettings):
     healthcheck_url: str = ""
 
     timezone: str = Field(default="America/New_York")
+
+    # Where HTTP response caches live; safe to delete at any time.
+    cache_dir: Path = Field(default_factory=lambda: Path.home() / ".cache" / "ffa")
+
+    @field_validator("cache_dir")
+    @classmethod
+    def _expand_home(cls, value: Path) -> Path:
+        return value.expanduser()
 
     @property
     def league_ids(self) -> list[str]:

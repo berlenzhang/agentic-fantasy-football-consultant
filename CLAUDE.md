@@ -69,6 +69,11 @@ module-level "current league" state.
 Timeouts, retries, and caching — no bare `httpx.get`, no exceptions. This covers
 Sleeper, projections, news, weather, Anthropic, and Resend.
 
+New clients wrap `ffa.http.HttpClient`, which supplies timeouts, retry with
+backoff, a request throttle, and a disk cache (`ffa.cache.DiskCache`). Give each
+endpoint an explicit `ttl`; pass `stale_if_error=True` only for data that changes
+slowly enough that an old copy beats a failed run (never rosters or news).
+
 ### 7. Run tests and ruff before finishing any task
 
 ```
@@ -77,6 +82,31 @@ uv run ruff check .
 uv run ruff format --check .
 uv run mypy      # also expected to pass
 ```
+
+## Sleeper API facts
+
+Verified against the live API, not just the docs (`src/ffa/sleeper/`):
+
+- Read-only. Limit is ~1000 requests/minute; `SleeperClient` throttles itself to 2/second.
+- `/players/nfl` is ~2.5MB gzipped (~12k entries) and should be fetched at most once
+  a day; it is cached for 24h and served stale if Sleeper is down.
+- An unknown *user* is HTTP 200 with a JSON `null`; an unknown *league* is a 404.
+  404 bodies are HTML or `null`: never parse an error body.
+- Responses are wider and nullier than the docs show: list/dict fields arrive as
+  `null` (models normalize them), and `/user` includes many extra fields (ignored,
+  and never stored). The docs' `username` on league users is absent in practice.
+- Team defenses are players whose id is the team code (`"CLE"`); they have no `full_name`.
+- The transactions `round` path parameter is the NFL week.
+- No endpoint for pending trade proposals has been found. See the README before
+  building anything that assumes one exists.
+
+## Tests
+
+- Tests never touch the network. `tests/conftest.py` fails any test that tries, and
+  serves recorded fixtures from `tests/fixtures/sleeper/` through `httpx.MockTransport`.
+- Re-record fixtures by hand with `uv run python scripts/record_fixtures.py`. It trims
+  responses and replaces real people's ids, names, and nicknames with placeholders.
+  Do not commit un-anonymized league data.
 
 ## Working notes
 

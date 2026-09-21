@@ -10,6 +10,9 @@ from typing import Annotated
 import typer
 
 from ffa.config import get_settings
+from ffa.http import HttpError
+from ffa.sleeper import SleeperClient
+from ffa.sleeper.roster_view import build_roster_view, render_roster
 
 app = typer.Typer(
     name="ffa",
@@ -35,6 +38,11 @@ def _resolve_leagues(league_id: list[str] | None) -> list[str]:
     return leagues
 
 
+def sleeper_client(*, refresh: bool = False) -> SleeperClient:
+    """The live Sleeper client. A seam so tests can swap in a fixture-backed one."""
+    return SleeperClient.from_settings(get_settings(), refresh=refresh)
+
+
 def _todo(command: str, leagues: list[str]) -> None:
     """Report what a command would do once implemented."""
     typer.echo(f"[not implemented] {command} for league(s): {', '.join(leagues)}")
@@ -50,6 +58,49 @@ def config() -> None:
     typer.echo(f"timezone:         {settings.timezone}")
     for name in ("anthropic_api_key", "resend_api_key", "healthcheck_url"):
         typer.echo(f"{name + ':':<18} {'set' if getattr(settings, name) else '(unset)'}")
+
+
+@app.command()
+def roster(
+    league_id: LeagueOption = None,
+    refresh: Annotated[
+        bool, typer.Option("--refresh", help="Ignore cached responses and re-fetch.")
+    ] = False,
+) -> None:
+    """Print your roster: position, team, injury status, and starter or bench."""
+    username = get_settings().sleeper_username
+    if not username:
+        raise typer.BadParameter("SLEEPER_USERNAME is not set.")
+    leagues = _resolve_leagues(league_id)
+
+    failed = False
+    try:
+        with sleeper_client(refresh=refresh) as sleeper:
+            user = sleeper.get_user(username)
+            if user is None:
+                typer.echo(f"error: Sleeper has no user named {username!r}.", err=True)
+                raise typer.Exit(1)
+            players = sleeper.get_players()
+            for lid in leagues:
+                league = sleeper.get_league(lid)
+                mine = next(
+                    (r for r in sleeper.get_rosters(lid) if r.is_owned_by(user.user_id)), None
+                )
+                if mine is None:
+                    typer.echo(f"error: {username} has no roster in league {lid}.", err=True)
+                    failed = True
+                    continue
+                members = {m.user_id: m for m in sleeper.get_league_users(lid)}
+                me = members.get(user.user_id)
+                team = (me.team_name if me else None) or user.display_name or username
+                typer.echo(f"{league.name} [{lid}] · {league.season} · {team}")
+                typer.echo(render_roster(build_roster_view(league, mine, players)))
+                typer.echo("")
+    except HttpError as exc:
+        typer.echo(f"error: Sleeper request failed: {exc} ({exc.url})", err=True)
+        raise typer.Exit(1) from exc
+    if failed:
+        raise typer.Exit(1)
 
 
 @app.command()
