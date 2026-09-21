@@ -18,6 +18,10 @@ src/ffa/
   jobs/      scheduled pipelines and healthchecks
 ```
 
+Outside the package: `config/` (user-edited settings, e.g. `news_feeds.yaml`), `docs/` (what
+was checked about external sources: `news_sources.md`), `scripts/` (manual fixture recorders),
+and `tests/`.
+
 ## Rules
 
 These are not style preferences. They define what the system is.
@@ -97,6 +101,16 @@ Verified against the live API, not just the docs (`src/ffa/sleeper/`):
   and never stored). The docs' `username` on league users is absent in practice.
 - Team defenses are players whose id is the team code (`"CLE"`); they have no `full_name`.
 - The transactions `round` path parameter is the NFL week.
+- `gsis_id` (the NFL's id) is filled in for only about 20% of active fantasy players, so it
+  cannot be the way to join another source's players to Sleeper's; match on name and team.
+- `news_updated` is a per-player timestamp in epoch milliseconds: when Sleeper last touched
+  that player's news, not necessarily when an injury changed.
+- `active` and `status` mean nothing for a player with no `team` (a retired quarterback is
+  still "Active"). Index players that have a team, plus your own roster.
+- Other sources spell teams differently: nflverse says `LA` where Sleeper says `LAR`, and
+  Sleeper itself still carries `OAK` on old players. Normalize with `data/teams.py`.
+- `injury_status` includes values beyond Out/Doubtful/Questionable (`IR`, `PUP`, `Sus`, `NA`).
+  Show them as given; the meaning of `NA` is not documented.
 - No endpoint for pending trade proposals has been found. See the README before
   building anything that assumes one exists.
 
@@ -134,19 +148,29 @@ NFL injury report via nflverse, and RSS feeds listed in `config/news_feeds.yaml`
 - Items the matcher cannot place are logged on `ffa.news.unmatched` and kept in the report; never
   drop them silently. One failing source must never stop the others (`collect_news` isolates it and
   reports it as a degraded flag).
+- News is the one thing not stored per league (rule 5): items describe players and teams, so they
+  are collected once and filtered to each league's roster only when shown. Anything that persists
+  news for later, or hands it to an agent, must attach the `league_id` at that point.
 - `ffa news` shows items from the last 24h about your roster; `--show-unmatched` and `-v` show the rest.
 
 ## Tests
 
-- Tests never touch the network. `tests/conftest.py` fails any test that tries, and
-  serves recorded fixtures from `tests/fixtures/sleeper/` through `httpx.MockTransport`.
-- Re-record fixtures by hand with `uv run python scripts/record_fixtures.py`. It trims
-  responses and replaces real people's ids, names, and nicknames with placeholders.
-  Do not commit un-anonymized league data.
+- Tests never touch the network. `tests/conftest.py` fails any test that tries, and serves
+  recorded fixtures through `httpx.MockTransport`: `FixtureServer` for Sleeper
+  (`tests/fixtures/sleeper/`) and `NewsServer` for feeds and the injury file
+  (`tests/fixtures/news/`, with a `news_http_factory` fixture to build clients over it).
+- Re-record by hand with `uv run python scripts/record_fixtures.py` (Sleeper) and
+  `uv run python scripts/record_news_fixtures.py` (news). Both go through the product's own
+  HTTP client, so they obey robots.txt.
+- Sleeper fixtures are trimmed, and real people's ids, names, and nicknames are replaced with
+  placeholders. Do not commit un-anonymized league data.
+- News fixtures are short excerpts of real feeds (three items each, article bodies removed) and a
+  few rows of the injury file. Keep them small: do not commit full articles.
 
 ## Working notes
 
 - Python 3.12, managed with `uv`. Add deps with `uv add` (`uv add --dev` for tooling).
 - Config comes from `.env` via pydantic-settings; `.env` is gitignored and
-  `.env.example` lists every key. Add new keys to both `Settings` and the example.
+  `.env.example` lists every key. Add new keys to both `Settings` and the example;
+  `tests/test_env_example.py` fails if they drift apart or if the example ships a real value.
 - `ffa.email` shadows nothing: absolute imports keep the stdlib `email` reachable.
