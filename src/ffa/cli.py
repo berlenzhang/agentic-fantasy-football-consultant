@@ -6,13 +6,14 @@ operate on a league take ``--league-id`` and default to every league in
 """
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from pathlib import Path
 from typing import Annotated
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import typer
 
+from ffa.agents.base import AgentClient
 from ffa.config import get_settings
 from ffa.data.feeds_config import ConfigError
 from ffa.data.matching import MIN_CONFIDENCE
@@ -23,8 +24,10 @@ from ffa.email.dryrun import DEFAULT_OUT_DIR, FileProvider
 from ffa.email.provider import EmailError, EmailProvider
 from ffa.email.resend import ResendProvider
 from ffa.http import HttpError
+from ffa.jobs.daily import DailyError, run_daily
 from ffa.sleeper import SleeperClient
 from ffa.sleeper.roster_view import build_roster_view, render_roster
+from ffa.store.state import StateStore
 
 app = typer.Typer(
     name="ffa",
@@ -65,6 +68,16 @@ def email_provider(*, dry_run: bool, out_dir: Path = DEFAULT_OUT_DIR) -> EmailPr
     if dry_run:
         return FileProvider(out_dir)
     return ResendProvider.from_settings(get_settings())
+
+
+def state_store() -> StateStore:
+    """The durable state store. A seam so tests can swap in an in-memory one."""
+    return StateStore.from_settings(get_settings())
+
+
+def agent_client(*, already_spent_usd: float) -> AgentClient:
+    """The live Anthropic-backed agent client. A seam so tests can swap in a fake one."""
+    return AgentClient.from_settings(get_settings(), already_spent_usd=already_spent_usd)
 
 
 def _utcnow() -> datetime:
@@ -306,9 +319,79 @@ def email_test(
 
 
 @app.command()
-def daily(league_id: LeagueOption = None) -> None:
-    """Run the full daily job: sync, simulate, advise, email, healthcheck ping."""
-    _todo("daily", _resolve_leagues(league_id))
+def daily(
+    league_id: LeagueOption = None,
+    dry_run: Annotated[
+        bool, typer.Option(help="Write the digest to out/ instead of sending it.")
+    ] = False,
+    refresh: Annotated[
+        bool, typer.Option("--refresh", help="Ignore cached responses and re-fetch.")
+    ] = False,
+) -> None:
+    """Ingest, validate, run the News and Editor agents, and email the digest.
+
+    Advisory only, as always: this reads Sleeper and news, and sends one email. It
+    never touches a roster, waiver, or trade.
+    """
+    settings = get_settings()
+    if not settings.sleeper_username:
+        raise typer.BadParameter("SLEEPER_USERNAME is not set.")
+    if not settings.anthropic_api_key:
+        raise typer.BadParameter("ANTHROPIC_API_KEY is not set.")
+    if not dry_run and not settings.email_to:
+        raise typer.BadParameter("EMAIL_TO is not set. Set it, or pass --dry-run.")
+    if not dry_run and not settings.resend_api_key:
+        raise typer.BadParameter("RESEND_API_KEY is not set. Set it, or pass --dry-run.")
+    leagues = _resolve_leagues(league_id)
+    try:
+        tz = ZoneInfo(settings.timezone)
+    except ZoneInfoNotFoundError as exc:
+        raise typer.BadParameter(f"TIMEZONE {settings.timezone!r} is not a valid zone.") from exc
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+
+    now = _utcnow()
+    # The daily cost cap resets at local midnight (CLAUDE.md: TIMEZONE governs "today").
+    midnight_local = datetime.combine(now.astimezone(tz).date(), time.min, tzinfo=tz)
+
+    with state_store() as store:
+        agent = agent_client(already_spent_usd=store.spend_since(midnight_local.astimezone(UTC)))
+        provider = email_provider(dry_run=dry_run)
+        try:
+            with sleeper_client(refresh=refresh) as sleeper, news_service(refresh=refresh) as news:
+                result = run_daily(
+                    settings,
+                    leagues,
+                    sleeper=sleeper,
+                    news=news,
+                    store=store,
+                    email=provider,
+                    agent_client=agent,
+                    now=now,
+                )
+        except DailyError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(1) from exc
+        except HttpError as exc:
+            typer.echo(f"error: Sleeper request failed: {exc} ({exc.url})", err=True)
+            raise typer.Exit(1) from exc
+        except EmailError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(1) from exc
+        finally:
+            provider.close()
+
+    for outcome in result.outcomes:
+        note = f" ({outcome.reason})" if outcome.reason else ""
+        typer.echo(f"{outcome.league_id}: {outcome.status}{note}")
+    if result.sent is None:
+        typer.echo("nothing to email: every league was blocked or unreachable")
+    else:
+        verb = "written to" if dry_run else "sent via"
+        typer.echo(f"digest {verb} {result.sent.provider}: {result.sent.reference}")
+    typer.echo(f"agent spend this run: ${agent.run_cost_usd:.4f} ({agent.run_tokens} tokens)")
+
+    if any(o.status == "failed" for o in result.outcomes):
+        raise typer.Exit(1)
 
 
 if __name__ == "__main__":  # pragma: no cover

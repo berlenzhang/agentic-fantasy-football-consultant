@@ -352,6 +352,17 @@ class StateStore:
         runs = self.recent_runs(league_id, job_type=job_type, limit=1)
         return runs[0] if runs else None
 
+    def spend_since(self, cutoff: datetime) -> float:
+        """Total ``cost_usd`` recorded on any run (any league, any status) started at or
+        after ``cutoff``. A daily cost cap is a whole-account budget, not a per-league one
+        (rule 5 keys storage by league; it doesn't require every read to be scoped to one),
+        so this is the one deliberately cross-league query in this store."""
+        row = self._conn.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0) AS total FROM runs WHERE started >= ?",
+            (_iso(cutoff),),
+        ).fetchone()
+        return float(row["total"])
+
     # -- recommendations -------------------------------------------------------------
 
     def save_recommendation(

@@ -25,7 +25,9 @@ FYI
 {% include "_item.txt.jinja" %}
 {% endfor %}
 {% endif %}
-{% if not league.has_items %}
+{% if league.agent_note %}
+{{ league.agent_note }}
+{% elif not league.has_items %}
 No change from projections.
 {% endif %}
 {% endfor %}

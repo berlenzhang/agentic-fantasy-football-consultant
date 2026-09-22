@@ -52,6 +52,10 @@ class LeagueSection:
     action_needed: tuple[DigestItem, ...] = ()
     watch: tuple[DigestItem, ...] = ()
     fyi: tuple[DigestItem, ...] = ()
+    # Set when code — never an agent — skipped interpretation for this league (the agent
+    # pipeline failed or a cost cap was hit): distinguishes a genuine "nothing to report"
+    # from "we couldn't check." Shown in place of "No change from projections."
+    agent_note: str | None = None
 
     @property
     def has_items(self) -> bool:

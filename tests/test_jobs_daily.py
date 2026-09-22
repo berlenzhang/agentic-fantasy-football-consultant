@@ -1,0 +1,327 @@
+"""`run_daily` end to end: ingest, gate, News agent, Editor agent, dedupe, email.
+
+Sleeper goes through the real `SleeperClient` over `FixtureServer` (a small synthetic
+league, not the big shared fixtures — this test wants full control over exactly which
+players exist and what news is about them). The Anthropic client is faked the same way
+as `test_agent_base.py`: a `.messages.create` stand-in, never real network or SDK
+transport. News collection and email delivery are faked directly, since both are
+already covered by their own test files — this file is about the orchestration.
+"""
+
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from conftest import FixtureServer
+from ffa.agents.base import AgentClient
+from ffa.config import Settings
+from ffa.data.news import NewsItem
+from ffa.data.news_service import NewsReport
+from ffa.email.provider import EmailError, OutboundEmail, SendResult
+from ffa.jobs.daily import DailyError, run_daily
+from ffa.sleeper import SleeperClient
+from ffa.store.state import StateStore
+from ffa.validate.gate import SLEEPER_INJURIES
+
+NOW = datetime(2026, 9, 22, 12, 0, tzinfo=UTC)
+LID = "L1"
+UID = "U1"
+
+# -- a small, fully controlled league ------------------------------------------------------------
+
+LEAGUE = {
+    "league_id": LID,
+    "name": "Test League",
+    "season": "2026",
+    "status": "in_season",
+    "total_rosters": 1,
+    "roster_positions": ["WR", "BN"],
+    "settings": {},
+}
+ROSTERS = [
+    {"roster_id": 1, "league_id": LID, "owner_id": UID, "starters": ["1"], "players": ["1", "2"]}
+]
+USERS = [{"user_id": UID, "display_name": "Manager One", "metadata": {"team_name": "Team One"}}]
+PLAYERS_JSON = {
+    "1": {"player_id": "1", "full_name": "Puka Nacua", "position": "WR", "team": "LAR"},
+    "2": {"player_id": "2", "full_name": "Bench Guy", "position": "RB", "team": "KC"},
+}
+NFL_STATE = {"season": "2026", "season_type": "regular", "week": 3}
+
+
+def install_league(server: FixtureServer) -> None:
+    server.overrides["user/manager1"] = {
+        "user_id": UID,
+        "username": "manager1",
+        "display_name": "Manager One",
+    }
+    server.overrides[f"league/{LID}"] = LEAGUE
+    server.overrides[f"league/{LID}/rosters"] = ROSTERS
+    server.overrides[f"league/{LID}/users"] = USERS
+    server.overrides["players/nfl"] = PLAYERS_JSON
+    server.overrides["state/nfl"] = NFL_STATE
+
+
+@pytest.fixture
+def sleeper(
+    server: FixtureServer, tmp_path: Path, sleeper_factory: Callable[[Path], SleeperClient]
+) -> SleeperClient:
+    install_league(server)
+    return sleeper_factory(tmp_path / "sleeper-cache")
+
+
+def news_item(headline: str, *, pid: str = "1", url: str = "https://example.com/a") -> NewsItem:
+    return NewsItem(
+        player_id=pid,
+        source="rss:Test Feed",
+        url=url,
+        published_at=NOW,
+        headline=headline,
+        summary="",
+        fetched_at=NOW,
+        confidence=0.9,
+        match="exact",
+    )
+
+
+class FakeNews:
+    def __init__(self, report: NewsReport) -> None:
+        self.report = report
+        self.calls: list[dict[str, Any]] = []
+
+    def collect(self, players: Any, *, season: int, roster_ids: Any, now: datetime) -> NewsReport:
+        self.calls.append({"season": season, "roster_ids": set(roster_ids), "now": now})
+        return self.report
+
+
+class FakeEmail:
+    name = "fake"
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.sent: OutboundEmail | None = None
+        self.closed = False
+
+    def send(self, message: OutboundEmail) -> SendResult:
+        if self.fail:
+            raise EmailError("simulated send failure", provider="fake")
+        self.sent = message
+        return SendResult("fake", "msg_1")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def usage() -> SimpleNamespace:
+    return SimpleNamespace(
+        input_tokens=100, output_tokens=50, cache_creation_input_tokens=0, cache_read_input_tokens=0
+    )
+
+
+def tool_reply(input_dict: dict[str, Any]) -> SimpleNamespace:
+    block = SimpleNamespace(type="tool_use", id="t1", name="respond", input=input_dict)
+    return SimpleNamespace(content=[block], usage=usage(), stop_reason="tool_use", model="m")
+
+
+class FakeMessages:
+    def __init__(self, replies: list[Any]) -> None:
+        self.replies = list(replies)
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        return self.replies.pop(0)
+
+
+def agent(replies: list[Any], *, cap: float = 10.0, already_spent: float = 0.0) -> AgentClient:
+    return AgentClient(
+        client=SimpleNamespace(messages=FakeMessages(replies)),
+        daily_cap_usd=cap,
+        already_spent_usd=already_spent,
+    )
+
+
+ACT_NOW_CLASSIFICATION = tool_reply(
+    {"item_ids": [0], "actions": ["act_now"], "reasons": ["ruled out"]}
+)
+IGNORE_CLASSIFICATION = tool_reply({"item_ids": [0], "actions": ["ignore"], "reasons": ["routine"]})
+EDITOR_REPLY = tool_reply(
+    {
+        "item_ids": [0],
+        "headlines": ["Start Nacua"],
+        "details": ["He's the clear play."],
+        "ranks": [1],
+    }
+)
+
+
+def settings(**overrides: Any) -> Settings:
+    base: dict[str, Any] = dict(
+        sleeper_username="manager1",
+        anthropic_api_key="key_test",
+        resend_api_key="key_test",
+        email_to="me@example.test",
+        email_from="ffa <onboarding@resend.dev>",
+    )
+    return Settings(_env_file=None, **(base | overrides))  # type: ignore[call-arg]
+
+
+def run(
+    sleeper: SleeperClient,
+    *,
+    news_items: list[NewsItem] | None = None,
+    news_ok: list[str] | None = None,
+    news_failed: dict[str, str] | None = None,
+    agent_replies: list[Any] | None = None,
+    cap: float = 10.0,
+    already_spent: float = 0.0,
+    email: FakeEmail | None = None,
+    store: StateStore | None = None,
+) -> tuple[Any, StateStore, FakeEmail, AgentClient]:
+    items = news_items if news_items is not None else [news_item("Nacua ruled out")]
+    report = NewsReport(
+        items=items,
+        sources_ok=news_ok if news_ok is not None else ["rss:Test Feed"],
+        sources_failed=news_failed if news_failed is not None else {},
+    )
+    the_store = store or StateStore()
+    the_email = email or FakeEmail()
+    the_agent = agent(agent_replies or [], cap=cap, already_spent=already_spent)
+    result = run_daily(
+        settings(),
+        [LID],
+        sleeper=sleeper,
+        news=FakeNews(report),  # type: ignore[arg-type]
+        store=the_store,
+        email=the_email,
+        agent_client=the_agent,
+        now=NOW,
+    )
+    return result, the_store, the_email, the_agent
+
+
+# -- the happy path -----------------------------------------------------------------------------
+
+
+def test_an_act_now_item_reaches_the_email_and_is_marked_sent(sleeper: SleeperClient) -> None:
+    result, store, email, _agent = run(
+        sleeper, agent_replies=[ACT_NOW_CLASSIFICATION, EDITOR_REPLY]
+    )
+    (outcome,) = result.outcomes
+    assert (outcome.league_id, outcome.status) == (LID, "success")
+    assert email.sent is not None and "Start Nacua" in email.sent.html
+    assert result.sent is not None and result.sent.reference == "msg_1"
+    assert store.already_sent(LID, "news:1:https://example.com/a", channel="email")
+    run_row = store.get_run(outcome.run_id)
+    assert run_row is not None and (run_row.status, run_row.tokens > 0) == ("success", True)
+
+
+def test_an_ignore_classification_never_reaches_the_editor_and_the_league_is_all_clear(
+    sleeper: SleeperClient,
+) -> None:
+    result, _store, email, _agent = run(sleeper, agent_replies=[IGNORE_CLASSIFICATION])
+    (outcome,) = result.outcomes
+    assert outcome.status == "success"
+    assert email.sent is not None
+    assert "No change from projections" in email.sent.html
+    assert "No action needed today" in email.sent.html
+
+
+def test_no_news_at_all_means_no_agent_call_and_an_all_clear(sleeper: SleeperClient) -> None:
+    result, _store, email, agent_client = run(sleeper, news_items=[], news_ok=[SLEEPER_INJURIES])
+    (outcome,) = result.outcomes
+    assert outcome.status == "success"
+    assert agent_client.calls == []
+    assert email.sent is not None and "No change from projections" in email.sent.html
+
+
+def test_every_news_source_down_skips_the_agent_and_degrades_the_run(
+    sleeper: SleeperClient,
+) -> None:
+    result, _store, email, agent_client = run(
+        sleeper, news_items=[], news_ok=[], news_failed={"rss:Test Feed": "HTTP 503"}
+    )
+    (outcome,) = result.outcomes
+    assert outcome.status == "degraded" and "news_unavailable" in (outcome.reason or "")
+    assert agent_client.calls == []
+    assert email.sent is not None  # still sends: a deterministic status-only digest
+
+
+# -- LLM failure: deterministic fallback, never nothing -------------------------------------------
+
+
+def test_a_broken_agent_response_falls_back_to_a_note_not_a_crash(sleeper: SleeperClient) -> None:
+    bad = tool_reply({"item_ids": [], "actions": [], "reasons": []})  # fails coverage, twice
+    result, _store, email, _agent = run(sleeper, agent_replies=[bad, bad])
+    (outcome,) = result.outcomes
+    assert outcome.status == "degraded" and "agent_unavailable" in (outcome.reason or "")
+    assert email.sent is not None
+    assert "couldn't run today" in email.sent.text
+
+
+def test_the_cost_cap_blocks_the_call_and_still_produces_a_deterministic_digest(
+    sleeper: SleeperClient,
+) -> None:
+    result, _store, email, agent_client = run(sleeper, cap=1.0, already_spent=1.0)
+    (outcome,) = result.outcomes
+    assert outcome.status == "degraded" and "agent_unavailable" in (outcome.reason or "")
+    assert agent_client.calls == []  # the cap refused the call before any request was sent
+    assert email.sent is not None and "couldn't run today" in email.sent.text
+
+
+# -- dedupe -----------------------------------------------------------------------------------
+
+
+def test_a_second_run_does_not_re_alert_the_same_article(sleeper: SleeperClient) -> None:
+    store = StateStore()
+    _result1, _store, _email1, _a1 = run(
+        sleeper, agent_replies=[ACT_NOW_CLASSIFICATION, EDITOR_REPLY], store=store
+    )
+    # The News agent still classifies it act_now again, but nothing survives to the editor.
+    result2, _store, email2, agent2 = run(
+        sleeper, agent_replies=[ACT_NOW_CLASSIFICATION], store=store
+    )
+    (outcome,) = result2.outcomes
+    assert outcome.status == "success"
+    assert len(agent2.calls) == 1  # classify ran; edit_digest did not
+    assert email2.sent is not None and "No change from projections" in email2.sent.html
+
+
+def test_a_failed_send_unmarks_the_alert_so_tomorrow_retries_it(sleeper: SleeperClient) -> None:
+    store = StateStore()
+    with pytest.raises(EmailError):
+        run(
+            sleeper,
+            agent_replies=[ACT_NOW_CLASSIFICATION, EDITOR_REPLY],
+            store=store,
+            email=FakeEmail(fail=True),
+        )
+    assert not store.already_sent(LID, "news:1:https://example.com/a", channel="email")
+
+
+# -- errors before/around the pipeline -----------------------------------------------------------
+
+
+def test_an_unknown_sleeper_user_raises_daily_error(
+    server: FixtureServer, tmp_path: Path, sleeper_factory: Callable[[Path], SleeperClient]
+) -> None:
+    server.overrides["user/manager1"] = None  # Sleeper's own way of saying "no such user"
+    sleeper = sleeper_factory(tmp_path / "cache")
+    with pytest.raises(DailyError, match="no user"):
+        run(sleeper)
+
+
+def test_a_league_with_no_roster_for_the_user_is_failed_and_excluded_from_the_email(
+    server: FixtureServer, tmp_path: Path, sleeper_factory: Callable[[Path], SleeperClient]
+) -> None:
+    install_league(server)
+    server.overrides[f"league/{LID}/rosters"] = []  # no roster owned by manager1
+    sleeper = sleeper_factory(tmp_path / "cache")
+    result, _store, email, _agent = run(sleeper)
+    (outcome,) = result.outcomes
+    assert outcome.status == "failed"
+    assert result.sent is None and email.sent is None

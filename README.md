@@ -32,7 +32,7 @@ uv run ffa simulate                          # deterministic lineup/matchup simu
 uv run ffa advise                            # generate recommendations
 uv run ffa send-email --dry-run              # render the digest (not yet wired to real recommendations)
 uv run ffa email-test --dry-run              # send a sample digest, to preview the templates
-uv run ffa daily                             # the full scheduled run
+uv run ffa daily --dry-run                   # ingest, gate, News + Editor agents, email (real, wired)
 ```
 
 All league-scoped commands accept repeatable `--league-id` and otherwise run
@@ -87,4 +87,7 @@ trade proposals as invisible to this system and keep checking them by hand.
 
 ## Status
 
-Scaffold plus a Sleeper client and `ffa roster`. The other subcommands are placeholders.
+Sleeper client, news ingestion, the ingest health gate, the News & Injury and Editor agents,
+email delivery, and `ffa daily` are wired end to end. `sync`, `import-projections`, `simulate`,
+`advise`, and `send-email` are still placeholders — `daily` runs the real pipeline directly
+rather than through them (see CLAUDE.md's "Daily job" section) until those commands exist too.

@@ -29,6 +29,14 @@ class Settings(BaseSettings):
     sleeper_league_ids: str = ""
 
     anthropic_api_key: str = ""
+    # Agents that interpret new information (CLAUDE.md agents/): a cheap model for the
+    # News & Injury agent's classification, and a stronger one for the Editor agent's
+    # ranking and payload writing. Both must be priced in agents/base.py's MODEL_PRICING.
+    news_agent_model: str = "claude-haiku-4-5"
+    editor_agent_model: str = "claude-opus-5"
+    # Total Anthropic spend allowed per calendar day, across every league's run. Once
+    # today's recorded spend reaches this, agents/base.py aborts rather than call further.
+    daily_cost_cap_usd: float = 2.00
     resend_api_key: str = ""
     email_to: str = ""
     # Resend's shared test sender only delivers to the account owner's own address, which is

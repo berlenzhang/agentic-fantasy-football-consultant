@@ -189,9 +189,58 @@ under `out/` instead, so "don't send it" is a provider swap, not a different cod
   line of every included partial, which glues list items together.
 - `email/digest.py` has `build_message` (renders a `Digest` into an `OutboundEmail`) and
   `sample_digest`, hand-written example content used only by `ffa email-test` to prove the
-  templates and providers work end to end. Nothing here reads the store or calls an agent —
-  there is no agent yet that writes a `Recommendation` a real digest could be built from.
-  `send-email` stays `[not implemented]` until `advise` exists to feed it.
+  templates and providers work end to end, independent of any agent or the store.
+- `jobs/daily.py` builds the real `Digest` the Editor agent produces (see below); `send-email`
+  and `advise` stay `[not implemented]` — `ffa daily` is the one wired path to a real send.
+
+## Agents
+
+`agents/base.py` is the only thing in this package that talks to Anthropic. `AgentClient.
+structured()` sends one request, forces it through a single tool call shaped like the caller's
+pydantic model (`strict: true`, `tool_choice` pinned to it), and validates the tool's `input`
+against that model itself — this is what "tool use" and "pydantic-validated structured output"
+mean here: one mechanism, not two. No multi-turn tool loop: nothing in this package fetches live
+data (code fetches, agents interpret — rule 1), so every call is one request, one validated
+answer, one repair retry on a validation failure before it raises `AgentError`.
+
+- Every schema an agent sends is flat, parallel arrays (`item_ids`, `actions`, `reasons`, ...),
+  never a nested list of objects — deliberately, so the JSON schema Anthropic sees is exactly
+  the flat shape their docs demonstrate. An `extra_check` callback on `structured()` catches
+  what pydantic alone can't (e.g. "every item id was covered exactly once") through the same
+  retry path.
+- Cost: `MODEL_PRICING` prices every model an agent is allowed to use; pointing `NEWS_AGENT_MODEL`
+  / `EDITOR_AGENT_MODEL` at an unpriced model is refused before any call. `CostCapExceeded` (an
+  `AgentError`) fires before a call once `AgentClient.spent_usd` — seeded from
+  `StateStore.spend_since` at construction — reaches `DAILY_COST_CAP_USD`; because the cap is a
+  property of the client, not any one call, hitting it mid-run makes every remaining call in that
+  run fail the same way, which is what "aborts the run" means in practice.
+- `agents/news_agent.py` (`classify_news`) turns roster-matched `NewsItem`s into `act_now` /
+  `monitor` / `ignore` with a reason, using roster context (starter/bench, position, team) code
+  already computed. The citation on the result is always the input `NewsItem`'s own
+  `source`/`url` (rule 4) — never the model's echo of it. Empty input, no call: rule 3, silence
+  over invention.
+- `agents/editor.py` (`edit_digest`) only ever sees `act_now`/`monitor` items — code maps that
+  action straight to an email section, a fixed rule kept out of the model's hands (rule 1). What
+  the Editor decides is order (`rank`) and the headline/detail text, grounded only in the item
+  and the News agent's own reason.
+
+## Daily job
+
+`jobs/daily.py`'s `run_daily` is what `ffa daily` calls: ingest each configured league, gate it,
+run the agents above, and send one email covering every league that had anything to check. A
+league whose Sleeper data is unusable (`HealthReport.blocked`) is skipped entirely — recorded as
+a failed run, never emailed, because the gate already said there is nothing safe to recommend.
+
+- **Nothing matters**: if nothing survives to `act_now`/`monitor`, that league's digest sections
+  are just empty — `email/content.py`'s existing "No change from projections." / "No action
+  needed today" is the all-clear, not a separate code path.
+- **An LLM call fails** (a bad response, the SDK giving up, or `CostCapExceeded`): the league
+  still gets a section — its `HealthReport` status line is entirely deterministic — with
+  `LeagueSection.agent_note` explaining the classifier didn't run today. Never a fabricated
+  substitute for what it would have said, and never nothing sent.
+- **Dedupe**: only news the News agent kept is checked against `alerts_sent`, keyed by player and
+  the article's own URL (`f"news:{player_id}:{url}"`) — claimed with `mark_sent` before the send
+  and rolled back with `unmark_sent` if it fails, per the store's documented contract.
 
 ## Tests
 

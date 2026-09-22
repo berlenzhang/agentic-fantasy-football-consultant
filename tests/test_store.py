@@ -324,6 +324,31 @@ def test_an_explicit_status_wins(store: StateStore) -> None:
     assert run is not None and (run.status, run.degraded_flags) == ("failed", ("sleeper_down",))
 
 
+def test_spend_since_is_zero_with_no_runs(store: StateStore, now: Clock) -> None:
+    assert store.spend_since(now.current) == 0.0
+
+
+def test_spend_since_sums_across_leagues_and_ignores_older_runs(
+    store: StateStore, now: Clock
+) -> None:
+    old_run = store.start_run(LEAGUE_ID, "daily")
+    store.record_usage(old_run, cost_usd=1.0)
+    store.finish_run(old_run)
+
+    now.advance(hours=1)
+    cutoff = now.current
+    run_a = store.start_run(LEAGUE_ID, "daily")
+    store.record_usage(run_a, cost_usd=0.25)
+    run_b = store.start_run(OTHER_LEAGUE_ID, "daily")
+    store.record_usage(run_b, cost_usd=0.10)
+    store.finish_run(run_b)
+    # run_a is left open (still "running") — spend_since counts it anyway.
+
+    assert store.spend_since(cutoff) == pytest.approx(0.35)
+    assert store.spend_since(now.current) == pytest.approx(0.35)  # exactly at the cutoff counts
+    assert store.spend_since(now.current + timedelta(seconds=1)) == 0.0
+
+
 def test_a_run_finishes_only_once_and_never_as_running(store: StateStore) -> None:
     run_id = store.start_run(LEAGUE_ID, "daily")
     with pytest.raises(ValueError, match="cannot finish"):

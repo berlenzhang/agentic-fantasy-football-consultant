@@ -61,7 +61,9 @@
     {% for item in league.fyi %}{% include "_item.html.jinja" %}{% endfor %}
     {% endif %}
 
-    {% if not league.has_items %}
+    {% if league.agent_note %}
+    <p class="no-change">{{ league.agent_note }}</p>
+    {% elif not league.has_items %}
     <p class="no-change">No change from projections.</p>
     {% endif %}
     {% if not loop.last %}<div style="height: 24px;"></div>{% endif %}
