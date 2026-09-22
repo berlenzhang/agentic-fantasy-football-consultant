@@ -223,6 +223,20 @@ well under a second for `n=10,000`, not per simulation.
 - `ffa.sim.calibration.calibration_curve(predicted_win_probability, won)` is for backtesting,
   not today's pipeline: a reliability curve plus Brier score, to check later whether real
   completed weeks' outcomes actually landed the way `simulate_matchup` said they would.
+- `ffa.sim.scout.scout_matchup` is the **Matchup Scout** — deterministic code, not an agent
+  (prediction, simulation, and thresholds are all rule 1 math). It predicts the opponent's lineup
+  from their Sleeper `Matchup` (their set starters, with empty/unavailable/unprojected slots
+  filled from their bench — an assumption of an attentive opponent, reported in
+  `opponent_substitutions`), and picks the risk posture from *my EV-optimal* lineup's win
+  probability: above `SCOUT_FAVORITE_THRESHOLD` (0.65) `floor`, below `SCOUT_UNDERDOG_THRESHOLD`
+  (0.40) `ceiling`, else `ev`. It ranks legal lineups (`sim.lineup.enumerate_lineups`: up to two
+  swaps from the EV optimum) by the posture's metric (p10 / p90 / expected points), every one
+  scored on the **same** draws (`sample_columns`, common random numbers) so small win-probability
+  gaps are real; `close_calls` labels gaps under `LINEUP_TOSS_UP_GAP`/`LINEUP_CLOSE_CALL_GAP`.
+  `cover=` guarantees a candidate that flips each named player's status (a late scratch's
+  replacement lineup can rank below the top `LINEUP_CANDIDATES` on projections alone).
+  Positions outside `StatLine` (DEF, K) are kept as set and count zero on both sides
+  (`unmodeled`); a skill player with no projection counts zero (`unprojected`).
 - None of this is wired into a CLI command or `jobs/daily.py` yet — `simulate`/`advise` are the
   eventual callers, still `[not implemented]`.
 
@@ -296,6 +310,15 @@ answer, one repair retry on a validation failure before it raises `AgentError`.
   action straight to an email section, a fixed rule kept out of the model's hands (rule 1). What
   the Editor decides is order (`rank`) and the headline/detail text, grounded only in the item
   and the News agent's own reason.
+- `agents/lineup_agent.py` (`recommend_lineup`) chooses among the Scout's candidates and nothing
+  else: it answers with a candidate number plus that candidate's starter ids, and
+  `validate/lineup.py` rejects anything that isn't exactly one candidate (an edit, an unoffered
+  player, an illegal lineup) through the usual single repair retry. Keeping candidate 0 is
+  `no_change_from_projections` with no evidence and code's fixed rationale; any other pick is
+  `deviates_from_optimizer` and must cite an `agents/evidence.py` `Evidence` item (news via
+  `Evidence.from_news`, inactives, weather — each carrying its own source/URL) about a player
+  that pick actually changes. No evidence touching any candidate's swap: no call at all. Win
+  probabilities, close calls, and the toss-up wording on the result are all the Scout's.
 
 ## Daily job
 

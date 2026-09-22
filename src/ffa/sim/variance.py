@@ -99,7 +99,7 @@ def compute_distribution_params(
     for position, entries in ranking_input.items():
         ranked = sorted(entries, key=lambda entry: entry[1], reverse=True)
         for rank, (player_id, _) in enumerate(ranked, start=1):
-            tier_of[player_id] = _tier_for(position, rank)
+            tier_of[player_id] = tier_for(position, rank)
 
     buckets: dict[tuple[str, str, str | None], list[float]] = defaultdict(list)
     for player_id, info in windows.items():
@@ -126,7 +126,8 @@ def _rb_role(window: Sequence[WeeklyActual]) -> str:
     return "receiving" if (total_rec / total_touches) >= REC_SHARE_THRESHOLD else "early_down"
 
 
-def _tier_for(position: str, rank: int) -> str:
+def tier_for(position: str, rank: int) -> str:
+    """The tier label for the ``rank``-th best player at ``position`` (1 = best)."""
     cutoffs = _TIER_CUTOFFS.get(position, [])
     for limit, label in cutoffs:
         if rank <= limit:

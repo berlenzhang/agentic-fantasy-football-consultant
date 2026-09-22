@@ -34,6 +34,20 @@ class Settings(BaseSettings):
     # ranking and payload writing. Both must be priced in agents/base.py's MODEL_PRICING.
     news_agent_model: str = "claude-haiku-4-5"
     editor_agent_model: str = "claude-opus-5"
+    # The Lineup agent, which only picks among optimizer-generated lineups (agents/
+    # lineup_agent.py). Must be priced in MODEL_PRICING like the others.
+    lineup_agent_model: str = "claude-sonnet-5"
+    # The Matchup Scout's risk posture (sim/scout.py): my win probability strictly above the
+    # favorite threshold ranks lineups floor-first, strictly below the underdog threshold
+    # ceiling-first, anything between by expected points.
+    scout_favorite_threshold: float = 0.65
+    scout_underdog_threshold: float = 0.40
+    # How many ranked lineups the Lineup agent may choose among, and the win-probability gaps
+    # (as fractions: 0.02 is 2 percentage points) under which two lineups are called a
+    # toss-up, or a close call.
+    lineup_candidates: int = 5
+    lineup_toss_up_gap: float = 0.02
+    lineup_close_call_gap: float = 0.05
     # Total Anthropic spend allowed per calendar day, across every league's run. Once
     # today's recorded spend reaches this, agents/base.py aborts rather than call further.
     daily_cost_cap_usd: float = 2.00

@@ -4,7 +4,7 @@ no residual pool)."""
 import numpy as np
 import pytest
 
-from ffa.sim.distributions import PlayerOutcome, sample_totals
+from ffa.sim.distributions import PlayerOutcome, sample_columns, sample_totals
 
 
 def test_a_locked_player_contributes_exactly_their_actual_points_every_draw() -> None:
@@ -60,3 +60,16 @@ def test_large_n_bootstrap_mean_converges_to_mean_plus_residual_mean() -> None:
     outcome = PlayerOutcome("1", mean=15.0, residuals=residuals)
     totals = sample_totals([outcome], n=200_000, rng=rng)
     assert totals.mean() == pytest.approx(15.0 + np.mean(residuals), abs=0.1)
+
+
+def test_columns_are_the_same_draws_totals_sum() -> None:
+    players = [
+        PlayerOutcome("a", mean=10.0, residuals=[-3.0, 0.0, 3.0]),
+        PlayerOutcome("b", mean=5.0),
+    ]
+    columns = sample_columns(players, n=500, rng=np.random.default_rng(4))
+    assert columns.shape == (500, 2)
+    assert np.all(columns[:, 1] == 5.0)
+    totals = sample_totals(players, n=500, rng=np.random.default_rng(4))
+    assert np.array_equal(columns.sum(axis=1), totals)
+    assert sample_columns([], n=3, rng=np.random.default_rng(0)).shape == (3, 0)

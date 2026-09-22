@@ -10,8 +10,9 @@ fixed set of positions (``FLEX``: RB/WR/TE; ``SUPER_FLEX``: QB/RB/WR/TE; ``WRRB_
 (``sleeper/models.py``) already filters them out before this module sees a slot list.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import combinations
 from typing import Literal
 
 import numpy as np
@@ -275,3 +276,84 @@ def _hill_climb_win_prob(
         if not improved:
             break
     return best
+
+
+def _seat_all(
+    player_ids: Sequence[str], positions: Mapping[str, str], slots: Sequence[str]
+) -> list[str | None] | None:
+    """A slot for every one of ``player_ids``, or None if no legal way to seat them all exists
+    (Kuhn's matching finds one whenever one exists, whatever order it tries players in)."""
+    eligible = {
+        pid: [i for i, slot in enumerate(slots) if positions[pid] in _eligible_positions(slot)]
+        for pid in player_ids
+    }
+    slot_owner: list[str | None] = [None] * len(slots)
+    for pid in player_ids:
+        if not _augment(pid, eligible, slot_owner, [False] * len(slots)):
+            return None
+    return slot_owner
+
+
+def is_legal_lineup(starters: Mapping[str, str], slots: Sequence[str]) -> bool:
+    """Whether ``starters`` (player id -> position) can all start at once under ``slots``: no
+    more players than slots, and some assignment gives each one a slot their position is
+    eligible for. Empty slots are legal (Sleeper allows them); over-filled ones are not."""
+    if len(starters) > len(slots):
+        return False
+    return _seat_all(sorted(starters), starters, slots) is not None
+
+
+def seat_lineup(
+    starters: Collection[str], roster: Sequence[RosterCandidate], slots: Sequence[str]
+) -> tuple[SlotAssignment, ...] | None:
+    """Slot assignments that start exactly ``starters``, or None if that set isn't a legal
+    lineup for this roster: a player not on it, one unavailable or locked on the bench, a
+    locked starter left out, or no way to fit everyone into ``slots``."""
+    by_id = {c.player_id: c for c in roster}
+    if any(pid not in by_id for pid in starters):
+        return None
+    owner, closed = _assign_locked(slots, roster)
+    locked_starting = {pid for pid in owner if pid is not None}
+    if not locked_starting <= set(starters):
+        return None
+    free = sorted(set(starters) - locked_starting)
+    if any(not by_id[pid].available or by_id[pid].locked for pid in free):
+        return None
+    open_indices = [i for i, shut in enumerate(closed) if not shut]
+    seated = _seat_all(
+        free, {pid: by_id[pid].position for pid in free}, [slots[i] for i in open_indices]
+    )
+    if seated is None:
+        return None
+    for open_pos, slot_idx in enumerate(open_indices):
+        owner[slot_idx] = seated[open_pos]
+    return tuple(SlotAssignment(slots[i], owner[i]) for i in range(len(slots)))
+
+
+def enumerate_lineups(
+    roster: Sequence[RosterCandidate], slots: Sequence[str], *, max_swaps: int = 2
+) -> list[tuple[SlotAssignment, ...]]:
+    """Legal lineups near the EV-optimal one, for something else to rank (CLAUDE.md rule 1:
+    code enumerates the legal choices, and whatever picks among them only ever picks).
+
+    The EV-optimal lineup comes first, followed by every legal lineup reachable by benching up
+    to ``max_swaps`` of its unlocked starters for the same number of available bench players
+    (any re-seating across flex slots that makes the swap fit is found by the matching). Each
+    distinct set of starters appears once. Not every legal lineup — a roster of 16 has far
+    more — but every one within ``max_swaps`` changes of the best projection, which is where a
+    real start/sit decision lives."""
+    base = _ev_assignment(roster, slots)
+    base_ids = frozenset(a.player_id for a in base if a.player_id is not None)
+    by_id = {c.player_id: c for c in roster}
+    swappable = sorted(pid for pid in base_ids if not by_id[pid].locked)
+    bench = sorted(
+        c.player_id for c in roster if c.available and not c.locked and c.player_id not in base_ids
+    )
+    lineups: list[tuple[SlotAssignment, ...]] = [tuple(base)]
+    for k in range(1, max_swaps + 1):
+        for out in combinations(swappable, k):
+            for into in combinations(bench, k):
+                seated = seat_lineup((base_ids - set(out)) | set(into), roster, slots)
+                if seated is not None:
+                    lineups.append(seated)
+    return lineups

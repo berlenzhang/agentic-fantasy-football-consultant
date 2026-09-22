@@ -3,7 +3,8 @@
 import json
 import os
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -14,9 +15,11 @@ from ffa.cache import DiskCache
 from ffa.config import get_settings
 from ffa.http import HttpClient
 from ffa.sleeper import SleeperClient
+from ffa.sleeper.models import League, Matchup, Player
 
 FIXTURES = Path(__file__).parent / "fixtures" / "sleeper"
 NEWS_FIXTURES = Path(__file__).parent / "fixtures" / "news"
+LINEUP_FIXTURES = Path(__file__).parent / "fixtures" / "lineup"
 LEAGUE_ID = "289646328504385536"
 MANAGER1_ID = "000000000000000001"
 
@@ -26,7 +29,13 @@ SETTINGS_ENV = [
     "ANTHROPIC_API_KEY",
     "NEWS_AGENT_MODEL",
     "EDITOR_AGENT_MODEL",
+    "LINEUP_AGENT_MODEL",
     "DAILY_COST_CAP_USD",
+    "SCOUT_FAVORITE_THRESHOLD",
+    "SCOUT_UNDERDOG_THRESHOLD",
+    "LINEUP_CANDIDATES",
+    "LINEUP_TOSS_UP_GAP",
+    "LINEUP_CLOSE_CALL_GAP",
     "RESEND_API_KEY",
     "HEALTHCHECK_URL",
     "EMAIL_TO",
@@ -224,3 +233,35 @@ def news_http_factory(news_server: NewsServer, clock: FakeClock) -> Callable[...
         )
 
     return build
+
+
+@dataclass(frozen=True)
+class LineupScenario:
+    """``tests/fixtures/lineup/week3.json``: one fictional league's week, for the Matchup
+    Scout and the Lineup agent."""
+
+    league: League
+    week: int
+    my_roster_id: int
+    players: Mapping[str, Player]
+    matchups: Sequence[Matchup]
+    points: Mapping[str, float]
+    residuals: Mapping[str, tuple[float, ...]]
+
+
+@pytest.fixture
+def lineup_scenario() -> LineupScenario:
+    raw = json.loads((LINEUP_FIXTURES / "week3.json").read_text())
+    players = {pid: Player.model_validate(p) for pid, p in raw["players"].items()}
+    by_position = {pos: tuple(pool) for pos, pool in raw["residuals"].items()}
+    return LineupScenario(
+        league=League.model_validate(raw["league"]),
+        week=raw["week"],
+        my_roster_id=raw["my_roster_id"],
+        players=players,
+        matchups=[Matchup.model_validate(m) for m in raw["matchups"]],
+        points=raw["projected_points"],
+        residuals={
+            pid: by_position[players[pid].position or ""] for pid in raw["projected_points"]
+        },
+    )
