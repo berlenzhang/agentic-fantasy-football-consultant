@@ -7,6 +7,7 @@ operate on a league take ``--league-id`` and default to every league in
 
 import logging
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -17,6 +18,10 @@ from ffa.data.feeds_config import ConfigError
 from ffa.data.matching import MIN_CONFIDENCE
 from ffa.data.news_service import NewsService
 from ffa.data.news_view import items_touching, render_news
+from ffa.email.digest import build_message, sample_digest
+from ffa.email.dryrun import DEFAULT_OUT_DIR, FileProvider
+from ffa.email.provider import EmailError, EmailProvider
+from ffa.email.resend import ResendProvider
 from ffa.http import HttpError
 from ffa.sleeper import SleeperClient
 from ffa.sleeper.roster_view import build_roster_view, render_roster
@@ -53,6 +58,13 @@ def sleeper_client(*, refresh: bool = False) -> SleeperClient:
 def news_service(*, refresh: bool = False) -> NewsService:
     """The live news service. A seam so tests can swap in a fixture-backed one."""
     return NewsService.from_settings(get_settings(), refresh=refresh)
+
+
+def email_provider(*, dry_run: bool, out_dir: Path = DEFAULT_OUT_DIR) -> EmailProvider:
+    """The provider to send through. A seam so tests can swap in a fake one."""
+    if dry_run:
+        return FileProvider(out_dir)
+    return ResendProvider.from_settings(get_settings())
 
 
 def _utcnow() -> datetime:
@@ -258,6 +270,39 @@ def send_email(
 ) -> None:
     """Render and send the daily digest."""
     typer.echo(f"[not implemented] send-email (dry_run={dry_run})")
+
+
+@app.command(name="email-test")
+def email_test(
+    dry_run: Annotated[
+        bool, typer.Option(help="Write the sample digest to out/ instead of sending it.")
+    ] = False,
+) -> None:
+    """Send a sample digest so you can see the layout before real recommendations exist."""
+    settings = get_settings()
+    if not dry_run and not settings.email_to:
+        raise typer.BadParameter("EMAIL_TO is not set. Set it, or pass --dry-run to preview.")
+    if not dry_run and not settings.resend_api_key:
+        raise typer.BadParameter("RESEND_API_KEY is not set. Set it, or pass --dry-run to preview.")
+
+    now = _utcnow()
+    digest = sample_digest(now)
+    message = build_message(
+        digest,
+        sender=settings.email_from,
+        to=settings.email_to or "preview@example.test",
+        idempotency_key=f"email-test:{now.isoformat()}",
+    )
+    provider = email_provider(dry_run=dry_run)
+    try:
+        result = provider.send(message)
+    except EmailError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        provider.close()
+    verb = "written to" if dry_run else "sent via"
+    typer.echo(f"sample digest {verb} {result.provider}: {result.reference}")
 
 
 @app.command()

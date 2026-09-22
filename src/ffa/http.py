@@ -28,15 +28,20 @@ log = logging.getLogger(__name__)
 RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 REDIRECT_STATUS = frozenset({301, 302, 303, 307, 308})
 DEFAULT_TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
+ERROR_BODY_CHARS = 500  # how much of a failed response :class:`HttpError` keeps
 
 
 class HttpError(Exception):
     """A request failed for good: non-retryable status, or retries ran out."""
 
-    def __init__(self, message: str, *, url: str, status_code: int | None = None) -> None:
+    def __init__(
+        self, message: str, *, url: str, status_code: int | None = None, body: str = ""
+    ) -> None:
         super().__init__(message)
         self.url = url
         self.status_code = status_code
+        # The start of the error response, for callers whose API explains its refusals.
+        self.body = body
 
 
 class NotFoundError(HttpError):
@@ -51,7 +56,7 @@ class BlockedError(HttpError):
 
 
 class HttpClient:
-    """Cached, throttled, retrying HTTP GET client.
+    """Cached, throttled, retrying HTTP client: GET with a cache, and JSON POST without one.
 
     ``base_url`` is prefixed to relative paths; absolute ``http(s)://`` URLs are used
     as given, so one client can serve many hosts (use ``""`` as the base then).
@@ -161,6 +166,26 @@ class HttpClient:
         )
         return body
 
+    def post_json(
+        self,
+        path: str,
+        *,
+        payload: Any,
+        headers: Mapping[str, str] | None = None,
+    ) -> Any:
+        """POST ``payload`` as JSON and return the decoded JSON response. Never cached.
+
+        Retried like a GET (timeouts, 429, 5xx), and a retry can repeat a request the server
+        already acted on. So the caller must make the request safe to repeat, for example
+        with an idempotency-key header the API honors. Redirects are not followed.
+        """
+        url = path if path.startswith(("http://", "https://")) else self._base_url + path
+        body = self._fetch(url, None, headers, 0, method="POST", payload=payload)
+        parsed = _decoded(json.loads, body)
+        if parsed is _UNDECODABLE:
+            raise HttpError("response body is not valid JSON", url=url, status_code=200)
+        return parsed
+
     def _get(
         self,
         path: str,
@@ -207,24 +232,29 @@ class HttpClient:
         params: Mapping[str, str | int] | None,
         headers: Mapping[str, str] | None,
         max_redirects: int,
+        *,
+        method: str = "GET",
+        payload: Any = None,
     ) -> bytes:
         last_problem = "no attempt made"
         last_status: int | None = None
+        last_body = ""
         for attempt in range(1, self._max_attempts + 1):
             retry_after: float | None = None
             try:
-                response = self._send(url, params, headers, max_redirects)
+                response = self._send(url, params, headers, max_redirects, method, payload)
             except httpx.TransportError as exc:
-                last_problem, last_status = f"{type(exc).__name__}: {exc}", None
+                last_problem, last_status, last_body = f"{type(exc).__name__}: {exc}", None, ""
             else:
                 status = response.status_code
+                body = response.text[:ERROR_BODY_CHARS]
                 if status == 404:
-                    raise NotFoundError("not found", url=url, status_code=404)
+                    raise NotFoundError("not found", url=url, status_code=404, body=body)
                 if response.is_success:
                     return response.content
                 if status not in RETRYABLE_STATUS:
-                    raise HttpError(f"HTTP {status}", url=url, status_code=status)
-                last_problem, last_status = f"HTTP {status}", status
+                    raise HttpError(f"HTTP {status}", url=url, status_code=status, body=body)
+                last_problem, last_status, last_body = f"HTTP {status}", status, body
                 retry_after = _retry_after(response)
 
             if attempt < self._max_attempts:
@@ -242,6 +272,7 @@ class HttpClient:
             f"{last_problem} (gave up after {self._max_attempts} attempts)",
             url=url,
             status_code=last_status,
+            body=last_body,
         )
 
     def _send(
@@ -250,6 +281,8 @@ class HttpClient:
         params: Mapping[str, str | int] | None,
         headers: Mapping[str, str] | None,
         max_redirects: int,
+        method: str = "GET",
+        payload: Any = None,
     ) -> httpx.Response:
         """One attempt: throttle, guard, request, and follow up to ``max_redirects`` hops.
 
@@ -263,7 +296,9 @@ class HttpClient:
             if self._guard:
                 self._guard(current)
             self._throttle()
-            response = self._client.get(current, params=current_params, headers=request_headers)
+            response = self._client.request(
+                method, current, params=current_params, headers=request_headers, json=payload
+            )
             location = response.headers.get("location")
             if response.status_code in REDIRECT_STATUS and location and hop < max_redirects:
                 current, current_params = urljoin(current, location), None

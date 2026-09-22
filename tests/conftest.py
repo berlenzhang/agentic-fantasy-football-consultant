@@ -27,6 +27,7 @@ SETTINGS_ENV = [
     "RESEND_API_KEY",
     "HEALTHCHECK_URL",
     "EMAIL_TO",
+    "EMAIL_FROM",
     "TIMEZONE",
     "CACHE_DIR",
     "DATA_DIR",

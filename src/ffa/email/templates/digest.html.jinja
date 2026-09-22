@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ subject }}</title>
+<style>
+  body { margin: 0; padding: 0; background: #f4f4f5; color: #1c1c1e;
+         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  .container { max-width: 600px; margin: 0 auto; padding: 16px; }
+  .card { background: #ffffff; border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+  .headline { font-size: 20px; font-weight: 700; line-height: 1.3; margin: 0 0 4px; }
+  .generated { font-size: 13px; color: #6b7280; margin: 0 0 16px; }
+  .note { background: #fef3c7; color: #78350f; border-radius: 8px; padding: 12px 16px;
+          font-size: 14px; margin-bottom: 16px; }
+  .league-name { font-size: 17px; font-weight: 700; margin: 0; }
+  .team-name { font-size: 14px; color: #6b7280; margin: 2px 0 10px; }
+  .status-line { font-size: 14px; margin: 0 0 16px; }
+  .section-title { font-size: 13px; font-weight: 700; text-transform: uppercase;
+                    letter-spacing: 0.04em; margin: 20px 0 8px; }
+  .section-title.action { color: #b91c1c; }
+  .section-title.watch { color: #b45309; }
+  .section-title.fyi { color: #374151; }
+  .item { padding: 12px 0; border-top: 1px solid #e5e7eb; }
+  .item:first-of-type { border-top: none; }
+  .item-headline { font-size: 15px; font-weight: 600; margin: 0 0 4px; }
+  .item-who { font-size: 13px; color: #6b7280; margin: 0 0 4px; }
+  .item-detail { font-size: 14px; line-height: 1.5; margin: 0 0 6px; }
+  .item-sources { font-size: 12px; color: #6b7280; }
+  .item-sources a { color: #2563eb; text-decoration: none; }
+  .no-change { font-size: 14px; color: #6b7280; font-style: italic; margin: 12px 0 0; }
+  .footer { font-size: 12px; color: #9ca3af; text-align: center; padding: 8px 16px 24px; }
+</style>
+</head>
+<body>
+<div class="container">
+  {% if digest.note %}
+  <div class="note">{{ digest.note }}</div>
+  {% endif %}
+  <div class="card">
+    <p class="headline">{{ headline }}</p>
+    <p class="generated">{{ digest.generated_at.strftime("%A, %B %-d %Y · %-I:%M %p %Z") }}</p>
+
+    {% for league in digest.leagues %}
+    <p class="league-name">{{ league.league_name }}</p>
+    <p class="team-name">{{ league.team_name }}</p>
+    <p class="status-line">{{ status_line(league.health) }}</p>
+
+    {% if league.action_needed %}
+    <p class="section-title action">Action Needed</p>
+    {% for item in league.action_needed %}{% include "_item.html.jinja" %}{% endfor %}
+    {% endif %}
+
+    {% if league.watch %}
+    <p class="section-title watch">Watch List</p>
+    {% for item in league.watch %}{% include "_item.html.jinja" %}{% endfor %}
+    {% endif %}
+
+    {% if league.fyi %}
+    <p class="section-title fyi">FYI</p>
+    {% for item in league.fyi %}{% include "_item.html.jinja" %}{% endfor %}
+    {% endif %}
+
+    {% if not league.has_items %}
+    <p class="no-change">No change from projections.</p>
+    {% endif %}
+    {% if not loop.last %}<div style="height: 24px;"></div>{% endif %}
+    {% endfor %}
+  </div>
+  <p class="footer">Advisory only &mdash; no moves were made on your behalf.</p>
+</div>
+</body>
+</html>

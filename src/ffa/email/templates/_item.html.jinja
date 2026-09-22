@@ -1,0 +1,12 @@
+{# One DigestItem, included from digest.html.jinja inside a section loop. #}
+<div class="item">
+  <p class="item-headline">{{ item.headline }}</p>
+  {% if item.subtitle %}
+  <p class="item-who">{{ item.subtitle }}</p>
+  {% endif %}
+  <p class="item-detail">{{ item.detail }}</p>
+  <p class="item-sources">
+    Source{{ "s" if item.sources|length > 1 else "" }}:
+    {% for url in item.sources %}<a href="{{ url }}">{{ url }}</a>{% if not loop.last %}, {% endif %}{% endfor %}
+  </p>
+</div>

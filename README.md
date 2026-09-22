@@ -30,7 +30,8 @@ uv run ffa sync                              # pull league state from Sleeper
 uv run ffa import-projections --source f.csv # import external consensus projections
 uv run ffa simulate                          # deterministic lineup/matchup simulation
 uv run ffa advise                            # generate recommendations
-uv run ffa send-email --dry-run              # render the digest
+uv run ffa send-email --dry-run              # render the digest (not yet wired to real recommendations)
+uv run ffa email-test --dry-run              # send a sample digest, to preview the templates
 uv run ffa daily                             # the full scheduled run
 ```
 

@@ -15,7 +15,7 @@ Section = Literal["starter", "bench", "reserve", "taxi"]
 
 # A lineup slot with nobody in it. Sleeper does not document its placeholder, so
 # both an empty string and "0" are treated as empty.
-_EMPTY_SLOTS = frozenset({"", "0"})
+EMPTY_SLOTS = frozenset({"", "0"})
 
 
 @dataclass(frozen=True)
@@ -41,7 +41,7 @@ def injury_text(player: Player) -> str:
 def _entry(
     section: Section, slot: str, player_id: str, players: Mapping[str, Player]
 ) -> RosterEntry:
-    if player_id in _EMPTY_SLOTS:
+    if player_id in EMPTY_SLOTS:
         return RosterEntry(section, slot, player_id, "(empty)", "-", "-", "-")
     player = players.get(player_id)
     if player is None:

@@ -1,0 +1,33 @@
+{% if digest.note %}
+[{{ digest.note }}]
+{% endif %}
+{{ headline }}
+{{ digest.generated_at.strftime("%A, %B %-d %Y · %-I:%M %p %Z") }}
+{% for league in digest.leagues %}
+====================================================================
+{{ league.league_name }} · {{ league.team_name }}
+{{ status_line(league.health) }}
+{% if league.action_needed %}
+ACTION NEEDED
+{% for item in league.action_needed %}
+{% include "_item.txt.jinja" %}
+{% endfor %}
+{% endif %}
+{% if league.watch %}
+WATCH LIST
+{% for item in league.watch %}
+{% include "_item.txt.jinja" %}
+{% endfor %}
+{% endif %}
+{% if league.fyi %}
+FYI
+{% for item in league.fyi %}
+{% include "_item.txt.jinja" %}
+{% endfor %}
+{% endif %}
+{% if not league.has_items %}
+No change from projections.
+{% endif %}
+{% endfor %}
+--------------------------------------------------------------------
+Advisory only -- no moves were made on your behalf.

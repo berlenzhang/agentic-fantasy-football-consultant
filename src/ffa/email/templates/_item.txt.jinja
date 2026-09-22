@@ -1,0 +1,7 @@
+{#- One DigestItem, included from digest.txt.jinja inside a section loop. -#}
+- {{ item.headline }}
+{% if item.subtitle %}
+  {{ item.subtitle }}
+{% endif %}
+  {{ item.detail }}
+  Source{{ "s" if item.sources|length > 1 else "" }}: {{ item.sources|join(", ") }}

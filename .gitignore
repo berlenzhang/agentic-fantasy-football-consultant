@@ -21,6 +21,8 @@ htmlcov/
 
 # Local data (caches, snapshots, sqlite)
 /data/
+# `--dry-run` email output
+/out/
 *.sqlite
 *.sqlite3
 *.db

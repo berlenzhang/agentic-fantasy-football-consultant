@@ -153,6 +153,46 @@ NFL injury report via nflverse, and RSS feeds listed in `config/news_feeds.yaml`
   news for later, or hands it to an agent, must attach the `league_id` at that point.
 - `ffa news` shows items from the last 24h about your roster; `--show-unmatched` and `-v` show the rest.
 
+## Health gate
+
+`validate/gate.py` runs after ingestion and before any agent. Ingestion describes each source
+(`SourceIngest`: when the data was current, fetch error, parsed and rejected record counts) and hands
+over the Sleeper data (`RosterContext`); `run_gate` returns a per-league `HealthReport` marking each
+source healthy, degraded, or failed, with reasons.
+
+- Checks: freshness (per-source max age in `DEFAULT_POLICY`), schema (rejected records; count them
+  with `parse_leniently` rather than letting one bad record raise), sanity (roster sizes against the
+  league, every starter has a name, position, and team).
+- Degraded sources are still usable; failed ones are not, and `FALLBACKS` says what replaces them. A
+  dead feed falls back to injury statuses; a failed Sleeper source is `blocking`: no agent runs for
+  that league. `report.news_available` false means agents say "no change from projections" (rule 3).
+- The gate fails closed: a required Sleeper source that was never ingested is failed, not absent.
+- Any new source needs an entry in `FALLBACKS` and, if it can go stale, in `DEFAULT_POLICY`.
+
+## Email
+
+`email/provider.py` defines `EmailProvider` (`send`, `close`) and the `OutboundEmail` it takes,
+so delivery can be swapped or backed up by a second provider later without touching the digest
+itself. `email/resend.py` is the live provider, over `HttpClient` like every other integration
+(rule 6); `email/dryrun.py` (`FileProvider`) writes the same message to `.html`/`.txt` files
+under `out/` instead, so "don't send it" is a provider swap, not a different code path.
+
+- `email/content.py` holds the digest itself (`Digest`, `LeagueSection`, `DigestItem`) and the
+  pure functions that phrase it: `headline` (the one-line "Do this" / "No action needed",
+  counted from `action_needed` items across leagues), `status_line` (from a league's
+  `HealthReport`), `subject_line`. This is code choosing wording from a count, per rule 1 — not
+  an agent's job. `DigestItem` refuses to exist without a source (rule 4).
+- `email/templates/` (Jinja2) renders `Digest` to HTML and text; `email/render.py` is the one
+  environment both go through. Autoescaping is on for the HTML templates and off for the text
+  ones, decided by filename (`*.html.jinja` vs `*.txt.jinja`) — never escape by hand in a
+  template. `keep_trailing_newline=True` is required: Jinja's default silently drops the last
+  line of every included partial, which glues list items together.
+- `email/digest.py` has `build_message` (renders a `Digest` into an `OutboundEmail`) and
+  `sample_digest`, hand-written example content used only by `ffa email-test` to prove the
+  templates and providers work end to end. Nothing here reads the store or calls an agent —
+  there is no agent yet that writes a `Recommendation` a real digest could be built from.
+  `send-email` stays `[not implemented]` until `advise` exists to feed it.
+
 ## Tests
 
 - Tests never touch the network. `tests/conftest.py` fails any test that tries, and serves

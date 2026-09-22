@@ -1,1 +1,1 @@
-"""Guardrails: citation checks, option-set membership, and no-arithmetic enforcement."""
+"""Guardrails: the ingest health gate, citation checks, option-set membership, no-arithmetic."""

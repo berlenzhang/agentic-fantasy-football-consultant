@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     anthropic_api_key: str = ""
     resend_api_key: str = ""
     email_to: str = ""
+    # Resend's shared test sender only delivers to the account owner's own address, which is
+    # this system's case; use a verified domain to send from your own.
+    email_from: str = "ffa <onboarding@resend.dev>"
     healthcheck_url: str = ""
 
     timezone: str = Field(default="America/New_York")
