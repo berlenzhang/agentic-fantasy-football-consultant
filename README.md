@@ -33,6 +33,7 @@ uv run ffa advise                            # generate recommendations
 uv run ffa send-email --dry-run              # render the digest (not yet wired to real recommendations)
 uv run ffa email-test --dry-run              # send a sample digest, to preview the templates
 uv run ffa daily --dry-run                   # ingest, gate, News + Editor agents, email (real, wired)
+uv run ffa healthcheck-test --fail           # ping Healthchecks.io directly, to test alerting
 ```
 
 All league-scoped commands accept repeatable `--league-id` and otherwise run
@@ -63,6 +64,57 @@ Sources and feeds are set in `config/news_feeds.yaml`; add your team's beat writ
 The NFL injury report comes from a third-party copy (nflverse), because NFL.com's terms forbid
 scraping: read `docs/news_sources.md` for what was checked and what to decide for yourself.
 
+## Automation (GitHub Actions)
+
+`.github/workflows/daily.yml` runs `ffa daily` on a schedule; `daily-backup.yml` runs it again
+two hours later, but only for a league whose primary run today didn't record success (see
+`--skip-if-succeeded-today` below). Both are ordinary GitHub Actions cron jobs — no server to
+run yourself.
+
+**Daylight saving.** GitHub Actions cron is UTC-only, so each workflow schedules *two* UTC
+times a DST-shift apart (e.g. 11:00 and 12:00 UTC for a 7:00am `America/New_York` target) and
+fires every day at both. `ffa daily --if-local-time 07:00` (`src/ffa/jobs/schedule_gate.py`)
+checks the real local time against `TIMEZONE` at run time and exits immediately — no Sleeper
+call, no email, no Healthchecks.io ping — on whichever firing isn't the actual target today. If
+you change `TIMEZONE`, update the `cron:` lines in both workflow files to match.
+
+**State persistence.** GitHub Actions runners are ephemeral: nothing on disk survives between
+runs, but `ffa`'s SQLite store (`StateStore`) remembers which alerts were already sent and each
+run's history — losing it means alerts get re-sent, not just a lost log. Each workflow run
+checks out `ffa.sqlite` from a dedicated `state` branch before running and commits the updated
+file back to that branch afterward (`peaceiris/actions-gh-pages`), even if the run failed. Both
+workflows share one `concurrency` group so they never race to push state at the same time. This
+is git-as-a-database: fine for one user's daily file, but if you ever see push conflicts on the
+`state` branch, that's the concurrency group not being enough — check for overlapping manual
+(`workflow_dispatch`) runs. The `state` branch will accumulate a commit a day; that's expected,
+and safe to squash or delete-and-recreate at any time (it holds no history you need — only the
+current `ffa.sqlite`).
+
+**Healthchecks.io.** Set `HEALTHCHECK_URL` (a [Healthchecks.io](https://healthchecks.io) check's
+ping URL) as a repo secret. `ffa daily` pings it on success and pings `<url>/fail` on failure
+(including an unhandled error); configure the check's schedule and grace period in
+Healthchecks.io itself so it alerts you if a ping doesn't arrive at all — that's what catches a
+GitHub Actions outage or a crash the code never gets to handle.
+
+**Required repo secrets** (Settings → Secrets and variables → Actions): everything in
+`.env.example` that isn't optional — `SLEEPER_USERNAME`, `SLEEPER_LEAGUE_IDS`,
+`ANTHROPIC_API_KEY`, `RESEND_API_KEY`, `EMAIL_TO` — plus `HEALTHCHECK_URL` and, if you don't
+want the `America/New_York` default, `TIMEZONE`. The workflow needs `contents: write` to push
+to the `state` branch, which the default `GITHUB_TOKEN` already has unless your org has
+restricted workflow permissions repo-wide.
+
+**Testing the alert path.** To confirm a failure actually reaches you, without touching
+Sleeper, email, or real state:
+
+```bash
+uv run ffa healthcheck-test --fail     # pings <HEALTHCHECK_URL>/fail directly
+```
+
+Then check Healthchecks.io shows the check as down and that you get notified. You can also run
+either workflow by hand from the Actions tab (`workflow_dispatch`, defaults to `--dry-run`) to
+exercise the full pipeline, or temporarily break a secret (e.g. `ANTHROPIC_API_KEY`) and trigger
+`daily.yml` to confirm a real pipeline failure also pings `/fail` and alerts you end to end.
+
 ## Sleeper and pending trades
 
 Nothing found so far shows that Sleeper's public API exposes trade proposals sent to
@@ -91,3 +143,5 @@ Sleeper client, news ingestion, the ingest health gate, the News & Injury and Ed
 email delivery, and `ffa daily` are wired end to end. `sync`, `import-projections`, `simulate`,
 `advise`, and `send-email` are still placeholders — `daily` runs the real pipeline directly
 rather than through them (see CLAUDE.md's "Daily job" section) until those commands exist too.
+GitHub Actions runs it on a schedule with a DST-safe gate, a backup run, and Healthchecks.io
+alerting — see "Automation" above.

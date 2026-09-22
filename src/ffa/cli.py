@@ -25,6 +25,8 @@ from ffa.email.provider import EmailError, EmailProvider
 from ffa.email.resend import ResendProvider
 from ffa.http import HttpError
 from ffa.jobs.daily import DailyError, run_daily
+from ffa.jobs.healthcheck import HealthcheckClient
+from ffa.jobs.schedule_gate import TargetTime, is_target_window, parse_local_time
 from ffa.sleeper import SleeperClient
 from ffa.sleeper.roster_view import build_roster_view, render_roster
 from ffa.store.state import StateStore
@@ -53,6 +55,19 @@ def _resolve_leagues(league_id: list[str] | None) -> list[str]:
     return leagues
 
 
+def _already_succeeded_today(store: StateStore, league_id: str, midnight_local: datetime) -> bool:
+    """Has ``league_id`` already had a non-failed ``daily`` run since local midnight?
+
+    Used by ``--skip-if-succeeded-today`` (a backup run): a run that is still ``running``
+    (killed mid-flight, never reaching ``finish_run``) does not count, so a genuinely stuck
+    primary run is retried rather than mistaken for a success.
+    """
+    run = store.latest_run(league_id, job_type="daily")
+    if run is None or run.started < midnight_local.astimezone(UTC):
+        return False
+    return run.status in ("success", "degraded")
+
+
 def sleeper_client(*, refresh: bool = False) -> SleeperClient:
     """The live Sleeper client. A seam so tests can swap in a fixture-backed one."""
     return SleeperClient.from_settings(get_settings(), refresh=refresh)
@@ -78,6 +93,11 @@ def state_store() -> StateStore:
 def agent_client(*, already_spent_usd: float) -> AgentClient:
     """The live Anthropic-backed agent client. A seam so tests can swap in a fake one."""
     return AgentClient.from_settings(get_settings(), already_spent_usd=already_spent_usd)
+
+
+def healthcheck_client() -> HealthcheckClient:
+    """The live Healthchecks.io client. A seam so tests can swap in a fake one."""
+    return HealthcheckClient.from_settings(get_settings())
 
 
 def _utcnow() -> datetime:
@@ -327,6 +347,32 @@ def daily(
     refresh: Annotated[
         bool, typer.Option("--refresh", help="Ignore cached responses and re-fetch.")
     ] = False,
+    if_local_time: Annotated[
+        str | None,
+        typer.Option(
+            "--if-local-time",
+            help=(
+                "Only run if TIMEZONE's current local time is within --window-minutes of this "
+                "HH:MM. Lets two UTC cron firings bracket a daylight-saving change: whichever "
+                "one isn't the real target exits immediately, without pinging Healthchecks.io."
+            ),
+        ),
+    ] = None,
+    window_minutes: Annotated[
+        int,
+        typer.Option(help="Minutes either side of --if-local-time that still count as a match."),
+    ] = 20,
+    skip_if_succeeded_today: Annotated[
+        bool,
+        typer.Option(
+            "--skip-if-succeeded-today",
+            help=(
+                "Drop leagues that already have a success or degraded 'daily' run since local "
+                "midnight. For a backup run: it only does anything for a league whose primary "
+                "run today didn't record success."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Ingest, validate, run the News and Editor agents, and email the digest.
 
@@ -350,10 +396,36 @@ def daily(
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
     now = _utcnow()
+
+    if if_local_time is not None:
+        try:
+            target = parse_local_time(if_local_time)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        if not is_target_window(now, settings.timezone, TargetTime(target, window_minutes)):
+            typer.echo(
+                f"local time is {now.astimezone(tz):%H:%M} ({settings.timezone}), outside the "
+                f"{if_local_time} ±{window_minutes}m window; nothing to do here "
+                "(the other cron firing covers this)."
+            )
+            return
+
     # The daily cost cap resets at local midnight (CLAUDE.md: TIMEZONE governs "today").
     midnight_local = datetime.combine(now.astimezone(tz).date(), time.min, tzinfo=tz)
 
-    with state_store() as store:
+    with healthcheck_client() as hc, state_store() as store:
+        if skip_if_succeeded_today:
+            leagues = [
+                lid for lid in leagues if not _already_succeeded_today(store, lid, midnight_local)
+            ]
+            if not leagues:
+                typer.echo(
+                    "every requested league already has a successful run today; nothing for "
+                    "this backup run to do."
+                )
+                hc.ping_success()
+                return
+
         agent = agent_client(already_spent_usd=store.spend_since(midnight_local.astimezone(UTC)))
         provider = email_provider(dry_run=dry_run)
         try:
@@ -370,28 +442,56 @@ def daily(
                 )
         except DailyError as exc:
             typer.echo(f"error: {exc}", err=True)
+            hc.ping_fail()
             raise typer.Exit(1) from exc
         except HttpError as exc:
             typer.echo(f"error: Sleeper request failed: {exc} ({exc.url})", err=True)
+            hc.ping_fail()
             raise typer.Exit(1) from exc
         except EmailError as exc:
             typer.echo(f"error: {exc}", err=True)
+            hc.ping_fail()
             raise typer.Exit(1) from exc
         finally:
             provider.close()
 
-    for outcome in result.outcomes:
-        note = f" ({outcome.reason})" if outcome.reason else ""
-        typer.echo(f"{outcome.league_id}: {outcome.status}{note}")
-    if result.sent is None:
-        typer.echo("nothing to email: every league was blocked or unreachable")
-    else:
-        verb = "written to" if dry_run else "sent via"
-        typer.echo(f"digest {verb} {result.sent.provider}: {result.sent.reference}")
-    typer.echo(f"agent spend this run: ${agent.run_cost_usd:.4f} ({agent.run_tokens} tokens)")
+        for outcome in result.outcomes:
+            note = f" ({outcome.reason})" if outcome.reason else ""
+            typer.echo(f"{outcome.league_id}: {outcome.status}{note}")
+        if result.sent is None:
+            typer.echo("nothing to email: every league was blocked or unreachable")
+        else:
+            verb = "written to" if dry_run else "sent via"
+            typer.echo(f"digest {verb} {result.sent.provider}: {result.sent.reference}")
+        typer.echo(f"agent spend this run: ${agent.run_cost_usd:.4f} ({agent.run_tokens} tokens)")
 
-    if any(o.status == "failed" for o in result.outcomes):
-        raise typer.Exit(1)
+        if any(o.status == "failed" for o in result.outcomes):
+            hc.ping_fail()
+            raise typer.Exit(1)
+        hc.ping_success()
+
+
+@app.command(name="healthcheck-test")
+def healthcheck_test(
+    fail: Annotated[
+        bool, typer.Option("--fail", help="Ping /fail instead of a success ping.")
+    ] = False,
+) -> None:
+    """Ping Healthchecks.io directly, to test alerting without touching Sleeper or email.
+
+    Use this to confirm the monitor actually alerts you: run with --fail, then check that
+    Healthchecks.io shows the check as down and that you get notified.
+    """
+    settings = get_settings()
+    if not settings.healthcheck_url:
+        raise typer.BadParameter("HEALTHCHECK_URL is not set.")
+    with healthcheck_client() as hc:
+        if fail:
+            hc.ping_fail()
+            typer.echo("pinged .../fail")
+        else:
+            hc.ping_success()
+            typer.echo("pinged success")
 
 
 if __name__ == "__main__":  # pragma: no cover
