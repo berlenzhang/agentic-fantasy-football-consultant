@@ -90,6 +90,28 @@ This is a proxy for how wrong a projection tends to be, not a projection itself:
 widens or narrows the range a simulator samples around an externally-sourced mean, and never
 predicts what a player will do (CLAUDE.md rule 2, and `ffa.sim.variance`'s own docstring).
 
+## Simulation
+
+`ffa.sim` (numpy-vectorized: a full `n=10,000` matchup simulation runs in milliseconds, not
+seconds) models each player as a distribution — an external projection's mean, widened by an
+empirical bootstrap of `ffa.sim.variance`'s pooled residuals — and simulates from there:
+
+```python
+from ffa.sim.distributions import PlayerOutcome
+from ffa.sim.simulate import simulate_matchup
+from ffa.sim.lineup import RosterCandidate, optimize_lineup
+
+result = simulate_matchup(my_lineup, opp_lineup, n=10_000)
+print(result.win_probability, result.my_percentiles)
+
+lineup = optimize_lineup(roster, league.starter_slots, objective="win_prob", opponent=opp_lineup)
+```
+
+See CLAUDE.md's "Simulation" section for why an empirical bootstrap over a parametric family,
+how live (mid-week) conditioning works, why `objective="ev"` is exact but `"win_prob"` is a
+documented local search, and where correlation (QB/WR stacks) would need to plug in — none of
+it is built in-house here (rule 2), and none of it is wired into a CLI command yet.
+
 ## Automation (GitHub Actions)
 
 `.github/workflows/daily.yml` runs `ffa daily` on a schedule; `daily-backup.yml` runs it again
@@ -168,9 +190,11 @@ trade proposals as invisible to this system and keep checking them by hand.
 Sleeper client, news ingestion, the ingest health gate, the News & Injury and Editor agents,
 email delivery, and `ffa daily` are wired end to end. `import-projections` (CSV, matched to
 Sleeper players) and `compute-variance` (spread estimation from nflverse actuals) are wired
-too, but standalone — neither feeds `daily` yet. `sync`, `simulate`, `advise`, and `send-email`
-are still placeholders; `simulate` is what will eventually consume scored projections and
-spread together. `daily` runs the real digest pipeline directly (see CLAUDE.md's "Daily job"
+too, but standalone — neither feeds `daily` yet. `ffa.sim.simulate`/`ffa.sim.lineup` (Monte
+Carlo matchup simulation and lineup optimization) are built and tested as a library but have no
+CLI command yet. `sync`, `simulate`, `advise`, and `send-email` are still placeholders;
+`simulate` is what will eventually call `ffa.sim.simulate`/`ffa.sim.lineup` on real
+league/roster data. `daily` runs the real digest pipeline directly (see CLAUDE.md's "Daily job"
 section) until these commands exist. GitHub Actions runs it on a schedule with a DST-safe
 gate, a backup run, and Healthchecks.io alerting — see "Automation" above.
 

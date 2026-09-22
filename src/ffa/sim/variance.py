@@ -177,4 +177,10 @@ def _distribution_payload(residuals: Sequence[float]) -> dict[str, Any]:
         # (a big game is more likely than an equally-large negative one; the floor is near
         # zero), so a simulator can sample these deciles instead of assuming symmetric noise.
         "quantiles": statistics.quantiles(residuals, n=10) if len(residuals) >= 2 else [],
+        # The pool itself, for ffa.sim.distributions to bootstrap from directly rather than
+        # reconstructing an approximate shape from the decile summary above. Typical bucket
+        # sizes here are small (a season's worth of pooled player-weeks, well under a few
+        # thousand), so storing the raw pool costs little and preserves whatever shape it
+        # actually has.
+        "residuals": list(residuals),
     }

@@ -185,6 +185,47 @@ categories — never a fantasy-point total; rule 2 needs the full line, not just
   wired into `jobs/daily.py` yet; `simulate` (what will consume scored projections and spread
   together) is still `[not implemented]`.
 
+## Simulation
+
+`ffa.sim` models each player as a distribution, not a point estimate, and simulates matchups
+and lineups over it — numpy underneath, vectorized per player so `simulate_matchup` runs in
+well under a second for `n=10,000`, not per simulation.
+
+- `ffa.sim.distributions.PlayerOutcome(player_id, mean, residuals, actual_points)`: `mean`
+  always comes from an external projection (rule 2, restated in this module's own docstring,
+  which also justifies the choice below and says exactly where correlation — QB/WR stacks —
+  would need to plug in). `residuals` is an empirical bootstrap pool, not a parametric family
+  (Normal/Log-Normal): fantasy scoring is right-skewed in a way that varies by position/tier/
+  role, which `sim.variance` already pools separately rather than assuming one shape. Empty
+  `residuals` degenerates to a zero-variance point estimate — a safe fallback, not a claim of
+  certainty. `actual_points`, when set, means the player already played: used exactly, with no
+  sampling — this is what makes live (mid-week) conditioning and pre-game projection the same
+  code path, not two.
+- `sim.variance`'s stored `payload` carries the raw pooled `residuals` list (not just the
+  summary stats described above), specifically so this module can bootstrap from it directly.
+- `ffa.sim.simulate.simulate_matchup(my_lineup, opp_lineup, *, n=10_000,
+  points_already_scored=PointsAlreadyScored(mine=, opponent=))` returns win/tie/lose
+  probabilities and each side's score percentiles. Live conditioning is `points_already_scored`
+  (a flat amount for anything not modeled per player, e.g. DEF/K) plus passing only the
+  players still left to play — the same function serves both a full-week projection and a
+  Sunday-afternoon in-progress one.
+- `ffa.sim.lineup.optimize_lineup(roster, slots, *, objective, opponent=None)` picks starters
+  under real Sleeper `roster_positions` (`FLEX`/`SUPER_FLEX`/`WRRB_FLEX`/`REC_FLEX`
+  eligibility, extend `_FLEX_ELIGIBILITY` for others), respecting `available` (byes/inactives —
+  sourced by the caller, not this module, per rule 1) and `locked` (already-started) players.
+  `objective="ev"` is exact: it's matroid greedy plus augmenting-path bipartite matching
+  (Kuhn's algorithm), not a naive per-slot greedy, because overlapping flex eligibility
+  (`WRRB_FLEX`/`REC_FLEX` competing for the same players) can make a naive greedy's immediate
+  slot commitment provably suboptimal — see `_max_value_assignment`'s docstring and
+  `tests/test_lineup.py`'s hand-checked case. `objective="win_prob"` is **not** exact — win
+  probability isn't separable per slot — and is a documented local search (hill-climb from the
+  EV-optimal seed, swapping starters for eligible bench alternatives while it keeps improving).
+- `ffa.sim.calibration.calibration_curve(predicted_win_probability, won)` is for backtesting,
+  not today's pipeline: a reliability curve plus Brier score, to check later whether real
+  completed weeks' outcomes actually landed the way `simulate_matchup` said they would.
+- None of this is wired into a CLI command or `jobs/daily.py` yet — `simulate`/`advise` are the
+  eventual callers, still `[not implemented]`.
+
 ## Health gate
 
 `validate/gate.py` runs after ingestion and before any agent. Ingestion describes each source
