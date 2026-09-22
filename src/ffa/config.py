@@ -54,11 +54,18 @@ class Settings(BaseSettings):
         default_factory=lambda: Path(__file__).resolve().parents[2] / "config" / "news_feeds.yaml"
     )
 
+    # Where hand-dropped consensus projection CSVs live (see data/projections/README.md).
+    # Repo-relative like news_feeds_file, and distinct from data_dir: that one is the SQLite
+    # state store's home, unrelated to this repo-local content directory.
+    projections_dir: Path = Field(
+        default_factory=lambda: Path(__file__).resolve().parents[2] / "data" / "projections"
+    )
+
     # Where durable state lives (the SQLite store). Unlike the cache this is NOT safe
     # to delete: it remembers which alerts were sent and what each run did.
     data_dir: Path = Field(default_factory=lambda: Path.home() / ".local" / "share" / "ffa")
 
-    @field_validator("cache_dir", "data_dir", "news_feeds_file")
+    @field_validator("cache_dir", "data_dir", "news_feeds_file", "projections_dir")
     @classmethod
     def _expand_home(cls, value: Path) -> Path:
         return value.expanduser()

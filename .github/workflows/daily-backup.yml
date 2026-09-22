@@ -1,0 +1,91 @@
+name: ffa daily digest (backup)
+
+# A second attempt, 2 hours after the primary window in daily.yml, for critical windows where
+# a missed digest actually costs you (waiver/lineup decisions). Same DST bracketing as
+# daily.yml — see its comments for how the two `cron:` lines and --if-local-time work together.
+#
+# --skip-if-succeeded-today (src/ffa/jobs/schedule_gate.py + src/ffa/cli.py) makes this only
+# do real work for a league whose primary run today didn't record success or degraded in
+# src/ffa/store/state.py's `runs` table. If the primary already covered every league, this run
+# is a no-op that still pings Healthchecks.io success — so a primary run that succeeded but
+# whose own ping got lost in transit doesn't cause a false "job missing" alert.
+#
+# If you'd rather this only run on specific days (e.g. only Thursday/Sunday, around games), add
+# a day-of-week field to both `cron:` lines below (cron's 5th field), or delete this workflow to
+# run every day only once and skip the backup entirely.
+on:
+  schedule:
+    - cron: "0 13 * * *" # 9:00am EDT (UTC-4)
+    - cron: "0 14 * * *" # 9:00am EST (UTC-5)
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Write the digest to out/ instead of sending it"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ffa-state
+  cancel-in-progress: false
+
+jobs:
+  daily-backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out ffa
+        uses: actions/checkout@v4
+
+      - name: Restore state DB from the state branch
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          ref: state
+          path: state-data
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run the backup job
+        env:
+          SLEEPER_USERNAME: ${{ secrets.SLEEPER_USERNAME }}
+          SLEEPER_LEAGUE_IDS: ${{ secrets.SLEEPER_LEAGUE_IDS }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          NEWS_AGENT_MODEL: ${{ secrets.NEWS_AGENT_MODEL }}
+          EDITOR_AGENT_MODEL: ${{ secrets.EDITOR_AGENT_MODEL }}
+          DAILY_COST_CAP_USD: ${{ secrets.DAILY_COST_CAP_USD }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
+          TIMEZONE: ${{ secrets.TIMEZONE }}
+          DATA_DIR: ${{ github.workspace }}/state-data
+        run: |
+          set -e
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            GATE="--if-local-time 09:00"
+          else
+            GATE=""
+          fi
+          if [ "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}" = "true" ]; then
+            uv run ffa daily $GATE --skip-if-succeeded-today --dry-run
+          else
+            uv run ffa daily $GATE --skip-if-succeeded-today
+          fi
+
+      - name: Persist state DB to the state branch
+        if: always()
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./state-data
+          publish_branch: state
+          keep_files: false
+          user_name: "ffa-bot"
+          user_email: "actions@users.noreply.github.com"
+          commit_message: "state: backup run ${{ github.run_id }}"

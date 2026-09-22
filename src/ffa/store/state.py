@@ -60,6 +60,24 @@ class Run:
 
 
 @dataclass(frozen=True)
+class DistributionParams:
+    """One bucket's spread estimate from :mod:`ffa.sim.variance` (CLAUDE.md rule 2: a proxy
+    for projection error, never a projection itself)."""
+
+    id: int
+    league_id: str
+    position: str
+    tier: str
+    role: str | None
+    season: str
+    week_start: int | None
+    week_end: int | None
+    sample_size: int
+    payload: Any
+    computed_at: datetime
+
+
+@dataclass(frozen=True)
 class Recommendation:
     recommendation_id: int
     league_id: str
@@ -238,6 +256,61 @@ class StateStore:
             (league_id, roster_id, limit),
         )
         return [_snapshot(row) for row in rows]
+
+    # -- projection variance (ffa.sim.variance) ---------------------------------------
+
+    def save_distribution_params(
+        self,
+        league_id: str,
+        *,
+        position: str,
+        tier: str,
+        role: str | None,
+        season: str,
+        week_start: int | None,
+        week_end: int | None,
+        sample_size: int,
+        payload: Any,
+    ) -> int:
+        """Store one bucket's spread estimate and return its id. Recomputing appends a new
+        row rather than overwriting, same as :meth:`save_roster_snapshots`."""
+        if sample_size < 0:
+            raise ValueError("sample_size cannot be negative")
+        cursor = self._conn.execute(
+            "INSERT INTO projection_variance (league_id, position, tier, role, season,"
+            " week_start, week_end, sample_size, payload, computed_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                league_id,
+                position,
+                tier,
+                role,
+                season,
+                week_start,
+                week_end,
+                sample_size,
+                _json(payload),
+                _iso(self._now()),
+            ),
+        )
+        assert cursor.lastrowid is not None
+        return cursor.lastrowid
+
+    def latest_distribution_params(
+        self, league_id: str, *, position: str | None = None
+    ) -> list[DistributionParams]:
+        """The most recent row per (position, tier, role) bucket, newest first."""
+        query = (
+            "SELECT * FROM projection_variance WHERE league_id = ? AND id IN"
+            " (SELECT MAX(id) FROM projection_variance WHERE league_id = ?"
+        )
+        args: list[Any] = [league_id, league_id]
+        if position is not None:
+            query += " AND position = ?"
+            args.append(position)
+        query += " GROUP BY position, tier, role)"
+        query += " ORDER BY position, tier, role"
+        return [_distribution(row) for row in self._conn.execute(query, args)]
 
     # -- alerts (deduplication) --------------------------------------------------
 
@@ -428,6 +501,22 @@ def _snapshot(row: sqlite3.Row) -> RosterSnapshot:
         week=row["week"],
         captured_at=datetime.fromisoformat(row["captured_at"]),
         roster=Roster.model_validate_json(row["payload"]),
+    )
+
+
+def _distribution(row: sqlite3.Row) -> DistributionParams:
+    return DistributionParams(
+        id=row["id"],
+        league_id=row["league_id"],
+        position=row["position"],
+        tier=row["tier"],
+        role=row["role"],
+        season=row["season"],
+        week_start=row["week_start"],
+        week_end=row["week_end"],
+        sample_size=row["sample_size"],
+        payload=json.loads(row["payload"]),
+        computed_at=datetime.fromisoformat(row["computed_at"]),
     )
 
 

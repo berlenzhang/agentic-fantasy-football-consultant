@@ -188,7 +188,15 @@ class Matcher:
             return self._match_hints(raw.hints)
         return self._match_text(raw)
 
-    # -- structured hints (the official injury report) --------------------------------
+    # -- structured hints (the official injury report, and any other structured source) --
+
+    def match_hints(self, hints: PlayerHints) -> MatchOutcome:
+        """Match structured player fields directly, without a ``RawNewsItem`` wrapper.
+
+        The public entry point for sources that already have name/team/position/gsis_id
+        fields (a projections CSV, an nflverse stats row) but nothing else `match()` needs.
+        """
+        return self._match_hints(hints)
 
     def _match_hints(self, hints: PlayerHints) -> MatchOutcome:
         if hints.gsis_id and hints.gsis_id in self._by_gsis:

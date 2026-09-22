@@ -153,6 +153,79 @@ NFL injury report via nflverse, and RSS feeds listed in `config/news_feeds.yaml`
   news for later, or hands it to an agent, must attach the `league_id` at that point.
 - `ffa news` shows items from the last 24h about your roster; `--show-unmatched` and `-v` show the rest.
 
+## Projections and scoring
+
+`ffa.data.projections` defines the shared shapes: `ProjectionSource` (a `Protocol`,
+`fetch(*, season, week) -> ProjectionBatch`), `StatLine` (raw offensive skill-position stat
+categories — never a fantasy-point total; rule 2 needs the full line, not just a number, so
+`sim.scoring` can apply any league's own rules to it), and `ProjectedStatLine`.
+
+- `ffa.data.csv_projections` is the only source so far: it scans `PROJECTIONS_DIR`
+  (`data/projections/`; see that directory's `README.md` for the expected columns) for
+  hand-dropped consensus CSVs. No scraper or paid API — CSV only, ask before adding either.
+- Column-validated with `validate.gate.parse_leniently`; a row matched to a Sleeper player via
+  `Matcher.match_hints` (`data/matching.py`) that can't be placed is kept and logged on
+  `ffa.projections.unmatched`, never dropped, same as news.
+- `ffa.sim.scoring.score(stats, scoring_settings, *, position=None)` is the deterministic
+  scorer (rule 1): it applies a league's real `scoring_settings` to a stat line. Sleeper
+  documents none of those keys anywhere; the ones this module knows were confirmed live
+  against Sleeper's own public demo league, not guessed. A key it doesn't know is never
+  silently ignored — `unsupported_keys()` names it.
+- `ffa.data.nflverse_stats` fetches actual (never projected) weekly stat lines from
+  nflverse's `player_stats` GitHub release, the same route `nflverse_injuries.py` uses (same
+  repo, same avoidance of the robots-disallowed `/releases/download/` URL).
+- `ffa.sim.variance` estimates outcome spread from those actuals: dispersion of a player's own
+  weekly points around his own trailing average, pooled by position/tier/RB-role (a documented
+  heuristic, not a derived fact) and stored per league (`store/migrations/0002_...sql`,
+  `StateStore.save_distribution_params`/`latest_distribution_params`) because spread of
+  *fantasy points* depends on the league's own scoring. A proxy for projection error, not a
+  measurement of it — it never touches a projection's mean, only how wide a range a simulator
+  should sample around one (rule 2).
+- `ffa import-projections` and `ffa compute-variance` are the CLI entry points. Neither is
+  wired into `jobs/daily.py` yet; `simulate` (what will consume scored projections and spread
+  together) is still `[not implemented]`.
+
+## Simulation
+
+`ffa.sim` models each player as a distribution, not a point estimate, and simulates matchups
+and lineups over it — numpy underneath, vectorized per player so `simulate_matchup` runs in
+well under a second for `n=10,000`, not per simulation.
+
+- `ffa.sim.distributions.PlayerOutcome(player_id, mean, residuals, actual_points)`: `mean`
+  always comes from an external projection (rule 2, restated in this module's own docstring,
+  which also justifies the choice below and says exactly where correlation — QB/WR stacks —
+  would need to plug in). `residuals` is an empirical bootstrap pool, not a parametric family
+  (Normal/Log-Normal): fantasy scoring is right-skewed in a way that varies by position/tier/
+  role, which `sim.variance` already pools separately rather than assuming one shape. Empty
+  `residuals` degenerates to a zero-variance point estimate — a safe fallback, not a claim of
+  certainty. `actual_points`, when set, means the player already played: used exactly, with no
+  sampling — this is what makes live (mid-week) conditioning and pre-game projection the same
+  code path, not two.
+- `sim.variance`'s stored `payload` carries the raw pooled `residuals` list (not just the
+  summary stats described above), specifically so this module can bootstrap from it directly.
+- `ffa.sim.simulate.simulate_matchup(my_lineup, opp_lineup, *, n=10_000,
+  points_already_scored=PointsAlreadyScored(mine=, opponent=))` returns win/tie/lose
+  probabilities and each side's score percentiles. Live conditioning is `points_already_scored`
+  (a flat amount for anything not modeled per player, e.g. DEF/K) plus passing only the
+  players still left to play — the same function serves both a full-week projection and a
+  Sunday-afternoon in-progress one.
+- `ffa.sim.lineup.optimize_lineup(roster, slots, *, objective, opponent=None)` picks starters
+  under real Sleeper `roster_positions` (`FLEX`/`SUPER_FLEX`/`WRRB_FLEX`/`REC_FLEX`
+  eligibility, extend `_FLEX_ELIGIBILITY` for others), respecting `available` (byes/inactives —
+  sourced by the caller, not this module, per rule 1) and `locked` (already-started) players.
+  `objective="ev"` is exact: it's matroid greedy plus augmenting-path bipartite matching
+  (Kuhn's algorithm), not a naive per-slot greedy, because overlapping flex eligibility
+  (`WRRB_FLEX`/`REC_FLEX` competing for the same players) can make a naive greedy's immediate
+  slot commitment provably suboptimal — see `_max_value_assignment`'s docstring and
+  `tests/test_lineup.py`'s hand-checked case. `objective="win_prob"` is **not** exact — win
+  probability isn't separable per slot — and is a documented local search (hill-climb from the
+  EV-optimal seed, swapping starters for eligible bench alternatives while it keeps improving).
+- `ffa.sim.calibration.calibration_curve(predicted_win_probability, won)` is for backtesting,
+  not today's pipeline: a reliability curve plus Brier score, to check later whether real
+  completed weeks' outcomes actually landed the way `simulate_matchup` said they would.
+- None of this is wired into a CLI command or `jobs/daily.py` yet — `simulate`/`advise` are the
+  eventual callers, still `[not implemented]`.
+
 ## Health gate
 
 `validate/gate.py` runs after ingestion and before any agent. Ingestion describes each source

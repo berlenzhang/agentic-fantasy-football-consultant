@@ -15,16 +15,23 @@ import typer
 
 from ffa.agents.base import AgentClient
 from ffa.config import get_settings
+from ffa.data.csv_projections import import_projections_dir, import_projections_file
 from ffa.data.feeds_config import ConfigError
-from ffa.data.matching import MIN_CONFIDENCE
+from ffa.data.matching import MIN_CONFIDENCE, Matcher
+from ffa.data.news import SourceError
 from ffa.data.news_service import NewsService
 from ffa.data.news_view import items_touching, render_news
+from ffa.data.nflverse_stats import NflverseStatsSource
+from ffa.data.projections import ProjectionError
 from ffa.email.digest import build_message, sample_digest
 from ffa.email.dryrun import DEFAULT_OUT_DIR, FileProvider
 from ffa.email.provider import EmailError, EmailProvider
 from ffa.email.resend import ResendProvider
 from ffa.http import HttpError
 from ffa.jobs.daily import DailyError, run_daily
+from ffa.jobs.healthcheck import HealthcheckClient
+from ffa.jobs.schedule_gate import TargetTime, is_target_window, parse_local_time
+from ffa.sim.variance import DEFAULT_MIN_SAMPLE, compute_distribution_params
 from ffa.sleeper import SleeperClient
 from ffa.sleeper.roster_view import build_roster_view, render_roster
 from ffa.store.state import StateStore
@@ -53,6 +60,19 @@ def _resolve_leagues(league_id: list[str] | None) -> list[str]:
     return leagues
 
 
+def _already_succeeded_today(store: StateStore, league_id: str, midnight_local: datetime) -> bool:
+    """Has ``league_id`` already had a non-failed ``daily`` run since local midnight?
+
+    Used by ``--skip-if-succeeded-today`` (a backup run): a run that is still ``running``
+    (killed mid-flight, never reaching ``finish_run``) does not count, so a genuinely stuck
+    primary run is retried rather than mistaken for a success.
+    """
+    run = store.latest_run(league_id, job_type="daily")
+    if run is None or run.started < midnight_local.astimezone(UTC):
+        return False
+    return run.status in ("success", "degraded")
+
+
 def sleeper_client(*, refresh: bool = False) -> SleeperClient:
     """The live Sleeper client. A seam so tests can swap in a fixture-backed one."""
     return SleeperClient.from_settings(get_settings(), refresh=refresh)
@@ -61,6 +81,15 @@ def sleeper_client(*, refresh: bool = False) -> SleeperClient:
 def news_service(*, refresh: bool = False) -> NewsService:
     """The live news service. A seam so tests can swap in a fixture-backed one."""
     return NewsService.from_settings(get_settings(), refresh=refresh)
+
+
+def nflverse_stats_source(
+    matcher: Matcher, *, season: int, refresh: bool = False
+) -> NflverseStatsSource:
+    """The live nflverse weekly-stats client. A seam so tests can swap in a fixture-backed one."""
+    return NflverseStatsSource.from_settings(
+        get_settings(), matcher, season=season, refresh=refresh
+    )
 
 
 def email_provider(*, dry_run: bool, out_dir: Path = DEFAULT_OUT_DIR) -> EmailProvider:
@@ -78,6 +107,11 @@ def state_store() -> StateStore:
 def agent_client(*, already_spent_usd: float) -> AgentClient:
     """The live Anthropic-backed agent client. A seam so tests can swap in a fake one."""
     return AgentClient.from_settings(get_settings(), already_spent_usd=already_spent_usd)
+
+
+def healthcheck_client() -> HealthcheckClient:
+    """The live Healthchecks.io client. A seam so tests can swap in a fake one."""
+    return HealthcheckClient.from_settings(get_settings())
 
 
 def _utcnow() -> datetime:
@@ -256,19 +290,170 @@ def sync(league_id: LeagueOption = None) -> None:
 
 @app.command(name="import-projections")
 def import_projections(
-    source: Annotated[str, typer.Option(help="Path to a consensus projections CSV.")],
+    source: Annotated[
+        str | None,
+        typer.Option(help="Import one specific CSV instead of scanning PROJECTIONS_DIR."),
+    ] = None,
     week: Annotated[
         int | None, typer.Option(help="NFL week; defaults to the current week.")
     ] = None,
+    show_unmatched: Annotated[
+        bool, typer.Option("--show-unmatched", help="List rows that couldn't be matched.")
+    ] = False,
+    refresh: Annotated[
+        bool,
+        typer.Option("--refresh", help="Ignore cached responses and re-fetch Sleeper players."),
+    ] = False,
 ) -> None:
-    """Import weekly consensus projections from an external source."""
-    typer.echo(f"[not implemented] import-projections from {source} (week={week or 'current'})")
+    """Import weekly consensus projections from CSVs, matched to Sleeper players.
+
+    Validates columns, matches each row to a Sleeper player (fuzzy name/team/position), and
+    never drops a row it couldn't match — see --show-unmatched. CSV only: no scraper or paid
+    API, per CLAUDE.md rule 2. Files come from PROJECTIONS_DIR (data/projections/ by default;
+    see data/projections/README.md for the expected columns).
+    """
+    settings = get_settings()
+    if not settings.sleeper_username:
+        raise typer.BadParameter("SLEEPER_USERNAME is not set.")
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+
+    try:
+        with sleeper_client(refresh=refresh) as sleeper:
+            players = sleeper.get_players()
+            state = sleeper.get_nfl_state()
+    except HttpError as exc:
+        typer.echo(f"error: Sleeper request failed: {exc} ({exc.url})", err=True)
+        raise typer.Exit(1) from exc
+
+    resolved_week = week or state.week
+    matcher = Matcher(players)
+
+    if source is not None:
+        path = Path(source)
+        if not path.is_file():
+            typer.echo(f"error: no such file: {path}", err=True)
+            raise typer.Exit(1)
+        try:
+            batch = import_projections_file(
+                path, matcher, season=int(state.season), week=resolved_week
+            )
+        except ProjectionError as exc:
+            typer.echo(f"error: {exc}", err=True)
+            raise typer.Exit(1) from exc
+        items, unmatched, files_ok, files_failed = (
+            batch.items,
+            batch.unmatched,
+            [path.name],
+            {},
+        )
+    else:
+        directory = settings.projections_dir
+        if not directory.is_dir():
+            typer.echo(f"error: PROJECTIONS_DIR does not exist: {directory}", err=True)
+            raise typer.Exit(1)
+        report = import_projections_dir(
+            directory, matcher, season=int(state.season), week=resolved_week
+        )
+        items, unmatched, files_ok, files_failed = (
+            report.items,
+            report.unmatched,
+            report.files_ok,
+            report.files_failed,
+        )
+
+    typer.echo(
+        f"week {resolved_week}: {len(items)} row(s) matched, {len(unmatched)} unmatched · "
+        f"{len(files_ok)} file(s) ok, {len(files_failed)} failed"
+        f"{'' if show_unmatched or not unmatched else ' (--show-unmatched lists them)'}"
+    )
+    if show_unmatched:
+        for entry in unmatched:
+            typer.echo(f"  [{entry.source}] {entry.row} — {entry.reason}")
+    for name, why in files_failed.items():
+        typer.echo(f"warning: file {name} failed: {why}", err=True)
+    if not files_ok:
+        raise typer.Exit(1)
 
 
 @app.command()
 def simulate(league_id: LeagueOption = None) -> None:
     """Run the deterministic lineup and matchup simulation."""
     _todo("simulate", _resolve_leagues(league_id))
+
+
+@app.command(name="compute-variance")
+def compute_variance(
+    league_id: LeagueOption = None,
+    season: Annotated[
+        int | None, typer.Option(help="NFL season; defaults to the current one.")
+    ] = None,
+    trailing_weeks: Annotated[
+        int, typer.Option(help="How many of a player's most recent games to use.")
+    ] = 6,
+    min_sample: Annotated[
+        int, typer.Option(help="Minimum pooled player-weeks before a bucket is trusted.")
+    ] = DEFAULT_MIN_SAMPLE,
+    refresh: Annotated[
+        bool, typer.Option("--refresh", help="Ignore cached responses and re-fetch.")
+    ] = False,
+) -> None:
+    """Estimate outcome spread from nflverse's actual weekly stats and store it per league.
+
+    A proxy for projection error (CLAUDE.md rule 2): this never chooses or adjusts a
+    projection's mean, only how wide a range a simulator should sample around one.
+    """
+    settings = get_settings()
+    if not settings.sleeper_username:
+        raise typer.BadParameter("SLEEPER_USERNAME is not set.")
+    leagues = _resolve_leagues(league_id)
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+
+    try:
+        with sleeper_client(refresh=refresh) as sleeper:
+            players = sleeper.get_players()
+            resolved_season = season or int(sleeper.get_nfl_state().season)
+            matcher = Matcher(players)
+            with nflverse_stats_source(
+                matcher, season=resolved_season, refresh=refresh
+            ) as stats_source:
+                weekly_actuals = stats_source.fetch()
+
+            weeks_seen = [w.week for w in weekly_actuals]
+            week_start = min(weeks_seen) if weeks_seen else None
+            week_end = max(weeks_seen) if weeks_seen else None
+
+            with state_store() as store:
+                for lid in leagues:
+                    league = sleeper.get_league(lid)
+                    store.upsert_league(league)
+                    buckets = compute_distribution_params(
+                        weekly_actuals,
+                        league.scoring_settings,
+                        trailing_weeks=trailing_weeks,
+                        min_sample=min_sample,
+                    )
+                    for bucket in buckets:
+                        store.save_distribution_params(
+                            lid,
+                            position=bucket.position,
+                            tier=bucket.tier,
+                            role=bucket.role,
+                            season=str(resolved_season),
+                            week_start=week_start,
+                            week_end=week_end,
+                            sample_size=bucket.sample_size,
+                            payload=dict(bucket.payload),
+                        )
+                    typer.echo(
+                        f"{lid}: {len(buckets)} bucket(s) from {len(weekly_actuals)} "
+                        f"weekly stat line(s) (season {resolved_season})"
+                    )
+    except HttpError as exc:
+        typer.echo(f"error: Sleeper request failed: {exc} ({exc.url})", err=True)
+        raise typer.Exit(1) from exc
+    except SourceError as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
 
 
 @app.command()
@@ -327,6 +512,32 @@ def daily(
     refresh: Annotated[
         bool, typer.Option("--refresh", help="Ignore cached responses and re-fetch.")
     ] = False,
+    if_local_time: Annotated[
+        str | None,
+        typer.Option(
+            "--if-local-time",
+            help=(
+                "Only run if TIMEZONE's current local time is within --window-minutes of this "
+                "HH:MM. Lets two UTC cron firings bracket a daylight-saving change: whichever "
+                "one isn't the real target exits immediately, without pinging Healthchecks.io."
+            ),
+        ),
+    ] = None,
+    window_minutes: Annotated[
+        int,
+        typer.Option(help="Minutes either side of --if-local-time that still count as a match."),
+    ] = 20,
+    skip_if_succeeded_today: Annotated[
+        bool,
+        typer.Option(
+            "--skip-if-succeeded-today",
+            help=(
+                "Drop leagues that already have a success or degraded 'daily' run since local "
+                "midnight. For a backup run: it only does anything for a league whose primary "
+                "run today didn't record success."
+            ),
+        ),
+    ] = False,
 ) -> None:
     """Ingest, validate, run the News and Editor agents, and email the digest.
 
@@ -350,10 +561,36 @@ def daily(
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
     now = _utcnow()
+
+    if if_local_time is not None:
+        try:
+            target = parse_local_time(if_local_time)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        if not is_target_window(now, settings.timezone, TargetTime(target, window_minutes)):
+            typer.echo(
+                f"local time is {now.astimezone(tz):%H:%M} ({settings.timezone}), outside the "
+                f"{if_local_time} ±{window_minutes}m window; nothing to do here "
+                "(the other cron firing covers this)."
+            )
+            return
+
     # The daily cost cap resets at local midnight (CLAUDE.md: TIMEZONE governs "today").
     midnight_local = datetime.combine(now.astimezone(tz).date(), time.min, tzinfo=tz)
 
-    with state_store() as store:
+    with healthcheck_client() as hc, state_store() as store:
+        if skip_if_succeeded_today:
+            leagues = [
+                lid for lid in leagues if not _already_succeeded_today(store, lid, midnight_local)
+            ]
+            if not leagues:
+                typer.echo(
+                    "every requested league already has a successful run today; nothing for "
+                    "this backup run to do."
+                )
+                hc.ping_success()
+                return
+
         agent = agent_client(already_spent_usd=store.spend_since(midnight_local.astimezone(UTC)))
         provider = email_provider(dry_run=dry_run)
         try:
@@ -370,28 +607,56 @@ def daily(
                 )
         except DailyError as exc:
             typer.echo(f"error: {exc}", err=True)
+            hc.ping_fail()
             raise typer.Exit(1) from exc
         except HttpError as exc:
             typer.echo(f"error: Sleeper request failed: {exc} ({exc.url})", err=True)
+            hc.ping_fail()
             raise typer.Exit(1) from exc
         except EmailError as exc:
             typer.echo(f"error: {exc}", err=True)
+            hc.ping_fail()
             raise typer.Exit(1) from exc
         finally:
             provider.close()
 
-    for outcome in result.outcomes:
-        note = f" ({outcome.reason})" if outcome.reason else ""
-        typer.echo(f"{outcome.league_id}: {outcome.status}{note}")
-    if result.sent is None:
-        typer.echo("nothing to email: every league was blocked or unreachable")
-    else:
-        verb = "written to" if dry_run else "sent via"
-        typer.echo(f"digest {verb} {result.sent.provider}: {result.sent.reference}")
-    typer.echo(f"agent spend this run: ${agent.run_cost_usd:.4f} ({agent.run_tokens} tokens)")
+        for outcome in result.outcomes:
+            note = f" ({outcome.reason})" if outcome.reason else ""
+            typer.echo(f"{outcome.league_id}: {outcome.status}{note}")
+        if result.sent is None:
+            typer.echo("nothing to email: every league was blocked or unreachable")
+        else:
+            verb = "written to" if dry_run else "sent via"
+            typer.echo(f"digest {verb} {result.sent.provider}: {result.sent.reference}")
+        typer.echo(f"agent spend this run: ${agent.run_cost_usd:.4f} ({agent.run_tokens} tokens)")
 
-    if any(o.status == "failed" for o in result.outcomes):
-        raise typer.Exit(1)
+        if any(o.status == "failed" for o in result.outcomes):
+            hc.ping_fail()
+            raise typer.Exit(1)
+        hc.ping_success()
+
+
+@app.command(name="healthcheck-test")
+def healthcheck_test(
+    fail: Annotated[
+        bool, typer.Option("--fail", help="Ping /fail instead of a success ping.")
+    ] = False,
+) -> None:
+    """Ping Healthchecks.io directly, to test alerting without touching Sleeper or email.
+
+    Use this to confirm the monitor actually alerts you: run with --fail, then check that
+    Healthchecks.io shows the check as down and that you get notified.
+    """
+    settings = get_settings()
+    if not settings.healthcheck_url:
+        raise typer.BadParameter("HEALTHCHECK_URL is not set.")
+    with healthcheck_client() as hc:
+        if fail:
+            hc.ping_fail()
+            typer.echo("pinged .../fail")
+        else:
+            hc.ping_success()
+            typer.echo("pinged success")
 
 
 if __name__ == "__main__":  # pragma: no cover

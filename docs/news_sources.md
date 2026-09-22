@@ -14,6 +14,7 @@ treated as disallowing everything, so the source is skipped rather than fetched.
 | NFL.com injury report | **no** | none | Terms forbid it; see below. |
 | NFL injury report via nflverse | yes, switchable | GitHub REST API | A third party's republication; see below. |
 | RSS feeds in `config/news_feeds.yaml` | yes | the feed URLs | Verified working 2026-09-21. |
+| nflverse weekly player stats (actual, not projected) | yes | GitHub REST API | Same repo as the injury report; see below. Feeds `ffa.sim.variance`, not news. |
 
 ## The official NFL injury report
 
@@ -58,6 +59,33 @@ was last refreshed on 2026-09-21 06:01 UTC and covers the 2026 season. What to k
 **Alternatives not built.** A licensed data API (for example Sportradar, SportsDataIO, or
 MySportsFeeds) would have clear provenance. Their current terms and pricing were not checked.
 ESPN's unofficial JSON endpoints were not used: they are undocumented and their terms are unclear.
+
+## nflverse weekly player stats
+
+Used by `src/ffa/data/nflverse_stats.py` to estimate outcome spread for the simulator
+(`ffa.sim.variance`) — not to feed the digest, so it isn't news, but it is the same
+`nflverse/nflverse-data` GitHub repository and route already vetted above for the injury
+report, so only what's specific to this release needs recording.
+
+- **Provenance and license.** Same repository as the injury report: nflverse republishes it,
+  the repo declares CC-BY-4.0, and the same caveat applies — nflverse's license cannot grant
+  rights beyond what its own upstream source has. Confirmed live on 2026-09-22: the release
+  tag is `player_stats`, with a per-season asset named `player_stats_<season>.csv` (a rolling
+  file, updated during that season) and, once a season finishes, an additional archival
+  `player_stats_season_<season>.csv`. This system reads the rolling per-season file, matching
+  `injuries_<season>.csv`'s naming pattern.
+- **Route.** Identical to the injury report: the robots-disallowed `/releases/download/` path
+  is never used; GitHub's REST API is used instead, and the redirect to
+  `release-assets.githubusercontent.com` is followed and robots-checked hop by hop, never
+  cached.
+- **Coverage.** Regular-season rows only (`season_type == "REG"`); QB, RB, WR, and TE (not the
+  wider fantasy-position set the news matcher uses, which also includes K — kicker stat lines
+  aren't part of this system's scoring model). The file's own `player_id` column is the NFL's
+  `gsis_id`, used for matching the same way the injury report's `gsis_id` is.
+- **What it is not.** This is *actual* historical fantasy production, never a projection —
+  nflverse publishes no historical projections. `ffa.sim.variance` uses the week-to-week
+  dispersion of these actuals as a proxy for how wrong an externally-sourced projection tends
+  to be, never as a projection or a performance prediction itself (CLAUDE.md rule 2).
 
 ## RSS feeds
 
