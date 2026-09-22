@@ -27,7 +27,8 @@ uv run ffa config      # verify what's loaded
 uv run ffa roster                            # your roster: slot, position, team, injury
 uv run ffa news                              # last 24h of news about your roster
 uv run ffa sync                              # pull league state from Sleeper
-uv run ffa import-projections --source f.csv # import external consensus projections
+uv run ffa import-projections                # import consensus CSVs dropped in data/projections/
+uv run ffa compute-variance                  # estimate outcome spread from nflverse actuals
 uv run ffa simulate                          # deterministic lineup/matchup simulation
 uv run ffa advise                            # generate recommendations
 uv run ffa send-email --dry-run              # render the digest (not yet wired to real recommendations)
@@ -63,6 +64,31 @@ uv run ffa news -v                      # log sources, failures, and unmatched i
 Sources and feeds are set in `config/news_feeds.yaml`; add your team's beat writers there.
 The NFL injury report comes from a third-party copy (nflverse), because NFL.com's terms forbid
 scraping: read `docs/news_sources.md` for what was checked and what to decide for yourself.
+
+## Projections, scoring, and spread
+
+Weekly projections always come from an external consensus source — never built in-house
+(CLAUDE.md rule 2). Drop a consensus export in `data/projections/` (columns documented in
+`data/projections/README.md`) and import it:
+
+```bash
+uv run ffa import-projections                  # scans PROJECTIONS_DIR, matches to Sleeper players
+uv run ffa import-projections --source f.csv   # import one specific file instead
+uv run ffa import-projections --show-unmatched # rows that couldn't be tied to a player
+```
+
+Fantasy points are always computed in code from a league's real `scoring_settings`
+(`ffa.sim.scoring`), never estimated by an agent. `ffa compute-variance` estimates how much a
+player's actual weekly output tends to swing around his own recent average, from nflverse's
+real historical stats, pooled by position and role and stored per league:
+
+```bash
+uv run ffa compute-variance --league-id 123456789012345678
+```
+
+This is a proxy for how wrong a projection tends to be, not a projection itself: it only
+widens or narrows the range a simulator samples around an externally-sourced mean, and never
+predicts what a player will do (CLAUDE.md rule 2, and `ffa.sim.variance`'s own docstring).
 
 ## Automation (GitHub Actions)
 
@@ -140,8 +166,16 @@ trade proposals as invisible to this system and keep checking them by hand.
 ## Status
 
 Sleeper client, news ingestion, the ingest health gate, the News & Injury and Editor agents,
-email delivery, and `ffa daily` are wired end to end. `sync`, `import-projections`, `simulate`,
-`advise`, and `send-email` are still placeholders — `daily` runs the real pipeline directly
-rather than through them (see CLAUDE.md's "Daily job" section) until those commands exist too.
-GitHub Actions runs it on a schedule with a DST-safe gate, a backup run, and Healthchecks.io
-alerting — see "Automation" above.
+email delivery, and `ffa daily` are wired end to end. `import-projections` (CSV, matched to
+Sleeper players) and `compute-variance` (spread estimation from nflverse actuals) are wired
+too, but standalone — neither feeds `daily` yet. `sync`, `simulate`, `advise`, and `send-email`
+are still placeholders; `simulate` is what will eventually consume scored projections and
+spread together. `daily` runs the real digest pipeline directly (see CLAUDE.md's "Daily job"
+section) until these commands exist. GitHub Actions runs it on a schedule with a DST-safe
+gate, a backup run, and Healthchecks.io alerting — see "Automation" above.
+
+The discrepancy check originally planned alongside the scoring calculator (comparing an
+imported projection's points against Sleeper's own) is on hold: no verified source of
+Sleeper's own projected points exists in this codebase today (see the "Projections and
+scoring" implementation plan/notes) — Player carries no points fields, and CLAUDE.md's own
+verified Sleeper API facts never mention a projections endpoint.

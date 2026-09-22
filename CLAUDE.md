@@ -153,6 +153,38 @@ NFL injury report via nflverse, and RSS feeds listed in `config/news_feeds.yaml`
   news for later, or hands it to an agent, must attach the `league_id` at that point.
 - `ffa news` shows items from the last 24h about your roster; `--show-unmatched` and `-v` show the rest.
 
+## Projections and scoring
+
+`ffa.data.projections` defines the shared shapes: `ProjectionSource` (a `Protocol`,
+`fetch(*, season, week) -> ProjectionBatch`), `StatLine` (raw offensive skill-position stat
+categories — never a fantasy-point total; rule 2 needs the full line, not just a number, so
+`sim.scoring` can apply any league's own rules to it), and `ProjectedStatLine`.
+
+- `ffa.data.csv_projections` is the only source so far: it scans `PROJECTIONS_DIR`
+  (`data/projections/`; see that directory's `README.md` for the expected columns) for
+  hand-dropped consensus CSVs. No scraper or paid API — CSV only, ask before adding either.
+- Column-validated with `validate.gate.parse_leniently`; a row matched to a Sleeper player via
+  `Matcher.match_hints` (`data/matching.py`) that can't be placed is kept and logged on
+  `ffa.projections.unmatched`, never dropped, same as news.
+- `ffa.sim.scoring.score(stats, scoring_settings, *, position=None)` is the deterministic
+  scorer (rule 1): it applies a league's real `scoring_settings` to a stat line. Sleeper
+  documents none of those keys anywhere; the ones this module knows were confirmed live
+  against Sleeper's own public demo league, not guessed. A key it doesn't know is never
+  silently ignored — `unsupported_keys()` names it.
+- `ffa.data.nflverse_stats` fetches actual (never projected) weekly stat lines from
+  nflverse's `player_stats` GitHub release, the same route `nflverse_injuries.py` uses (same
+  repo, same avoidance of the robots-disallowed `/releases/download/` URL).
+- `ffa.sim.variance` estimates outcome spread from those actuals: dispersion of a player's own
+  weekly points around his own trailing average, pooled by position/tier/RB-role (a documented
+  heuristic, not a derived fact) and stored per league (`store/migrations/0002_...sql`,
+  `StateStore.save_distribution_params`/`latest_distribution_params`) because spread of
+  *fantasy points* depends on the league's own scoring. A proxy for projection error, not a
+  measurement of it — it never touches a projection's mean, only how wide a range a simulator
+  should sample around one (rule 2).
+- `ffa import-projections` and `ffa compute-variance` are the CLI entry points. Neither is
+  wired into `jobs/daily.py` yet; `simulate` (what will consume scored projections and spread
+  together) is still `[not implemented]`.
+
 ## Health gate
 
 `validate/gate.py` runs after ingestion and before any agent. Ingestion describes each source

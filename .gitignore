@@ -19,8 +19,12 @@ dist/
 .coverage
 htmlcov/
 
-# Local data (caches, snapshots, sqlite)
-/data/
+# Local data (caches, snapshots, sqlite) is ignored by default...
+/data/*
+# ...except the projections directory the CSV importer reads from: keep the directory and
+# its README, but still ignore the CSVs you drop in it (your own downloads, not committed).
+!/data/projections/
+/data/projections/*.csv
 # `--dry-run` email output
 /out/
 *.sqlite

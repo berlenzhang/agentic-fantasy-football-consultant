@@ -8,7 +8,15 @@ runner = CliRunner()
 def test_help_lists_commands() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
-    for command in ("sync", "import-projections", "simulate", "advise", "send-email", "daily"):
+    for command in (
+        "sync",
+        "import-projections",
+        "simulate",
+        "compute-variance",
+        "advise",
+        "send-email",
+        "daily",
+    ):
         assert command in result.output
 
 

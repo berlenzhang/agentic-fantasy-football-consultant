@@ -92,10 +92,12 @@ def test_state_survives_reopening_and_migrations_run_once(tmp_path: Path, league
     with StateStore(path) as first:
         first.upsert_league(league)
         first.mark_sent(LEAGUE_ID, "k", "email")
+        applied = scalar(first, "SELECT COUNT(*) FROM schema_migrations")
     with StateStore(path) as second:
         assert second.get_league(LEAGUE_ID) == league
         assert second.already_sent(LEAGUE_ID, "k", "email")
-        assert scalar(second, "SELECT COUNT(*) FROM schema_migrations") == 1
+        # Reopening re-runs the migration check but must not re-apply anything already recorded.
+        assert scalar(second, "SELECT COUNT(*) FROM schema_migrations") == applied
 
 
 def test_from_settings_puts_the_database_in_data_dir(tmp_path: Path) -> None:
@@ -205,6 +207,119 @@ def test_rosters_from_another_league_are_refused(
     with pytest.raises(ValueError, match="belongs to league"):
         store.save_roster_snapshots(OTHER_LEAGUE_ID, rosters)  # these are LEAGUE_ID's rosters
     assert scalar(store, "SELECT COUNT(*) FROM roster_snapshots") == 0
+
+
+# -- projection variance (ffa.sim.variance) --------------------------------------------------
+
+
+def test_distribution_params_roundtrip_and_track_the_latest_per_bucket(
+    store: StateStore, now: Clock, league: League
+) -> None:
+    store.upsert_league(league)
+    payload_v1 = {"family": "empirical", "mean_residual": 0.0, "std": 4.2, "quantiles": [1.0]}
+    store.save_distribution_params(
+        LEAGUE_ID,
+        position="WR",
+        tier="WR1",
+        role=None,
+        season="2026",
+        week_start=1,
+        week_end=6,
+        sample_size=72,
+        payload=payload_v1,
+    )
+    now.advance(days=7)
+    payload_v2 = {"family": "empirical", "mean_residual": 0.1, "std": 4.5, "quantiles": [1.1]}
+    store.save_distribution_params(
+        LEAGUE_ID,
+        position="WR",
+        tier="WR1",
+        role=None,
+        season="2026",
+        week_start=2,
+        week_end=7,
+        sample_size=84,
+        payload=payload_v2,
+    )
+
+    latest = store.latest_distribution_params(LEAGUE_ID)
+    assert len(latest) == 1  # same bucket recomputed: only the newest row shows
+    bucket = latest[0]
+    assert bucket.position == "WR" and bucket.tier == "WR1" and bucket.role is None
+    assert bucket.sample_size == 84
+    assert bucket.payload == payload_v2
+    assert bucket.computed_at == now.current
+
+
+def test_distribution_params_are_kept_separate_per_bucket_and_filterable_by_position(
+    store: StateStore, league: League
+) -> None:
+    store.upsert_league(league)
+    for position, tier, role in [
+        ("WR", "WR1", None),
+        ("RB", "RB1", "receiving"),
+        ("RB", "RB1", "early_down"),
+    ]:
+        store.save_distribution_params(
+            LEAGUE_ID,
+            position=position,
+            tier=tier,
+            role=role,
+            season="2026",
+            week_start=1,
+            week_end=6,
+            sample_size=25,
+            payload={"family": "empirical", "mean_residual": 0.0, "std": 1.0, "quantiles": []},
+        )
+    assert {(b.position, b.tier, b.role) for b in store.latest_distribution_params(LEAGUE_ID)} == {
+        ("WR", "WR1", None),
+        ("RB", "RB1", "receiving"),
+        ("RB", "RB1", "early_down"),
+    }
+    rb_only = store.latest_distribution_params(LEAGUE_ID, position="RB")
+    assert {b.tier for b in rb_only} == {"RB1"}
+    assert len(rb_only) == 2
+
+
+def test_distribution_params_history_is_kept_not_overwritten(
+    store: StateStore, league: League
+) -> None:
+    store.upsert_league(league)
+    for _ in range(3):
+        store.save_distribution_params(
+            LEAGUE_ID,
+            position="WR",
+            tier="WR1",
+            role=None,
+            season="2026",
+            week_start=1,
+            week_end=6,
+            sample_size=25,
+            payload={"family": "empirical", "mean_residual": 0.0, "std": 1.0, "quantiles": []},
+        )
+    assert scalar(store, "SELECT COUNT(*) FROM projection_variance") == 3
+    assert len(store.latest_distribution_params(LEAGUE_ID)) == 1
+
+
+def test_a_negative_sample_size_is_rejected(store: StateStore, league: League) -> None:
+    store.upsert_league(league)
+    with pytest.raises(ValueError, match="sample_size"):
+        store.save_distribution_params(
+            LEAGUE_ID,
+            position="WR",
+            tier="WR1",
+            role=None,
+            season="2026",
+            week_start=1,
+            week_end=6,
+            sample_size=-1,
+            payload={},
+        )
+
+
+def test_no_distribution_params_yet_is_an_empty_list(store: StateStore, league: League) -> None:
+    store.upsert_league(league)
+    assert store.latest_distribution_params(LEAGUE_ID) == []
 
 
 # -- alerts --------------------------------------------------------------------------------
