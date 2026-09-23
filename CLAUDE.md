@@ -130,6 +130,9 @@ forgets which alerts were sent, so the next run re-sends them.
   `mark_sent` first and `unmark_sent` if the send fails.
 - `save_recommendation` records an agent's sources and confidence but does not judge them;
   citation checks belong in `validate/` (rule 4).
+- `log_rejection` / `rejections_for_run` (`output_rejections`, migration 0003) record every
+  recommendation `validate/output.py` refused: one row per rejected attempt, with the payload and
+  the broken rules.
 
 ## News
 
@@ -319,6 +322,16 @@ answer, one repair retry on a validation failure before it raises `AgentError`.
   `Evidence.from_news`, inactives, weather — each carrying its own source/URL) about a player
   that pick actually changes. No evidence touching any candidate's swap: no call at all. Win
   probabilities, close calls, and the toss-up wording on the result are all the Scout's.
+- `validate/output.py` is the last gate before the Editor, and `approve_lineup` is the only way a
+  lineup reaches it (as an `ApprovedLineup`). It checks the pick against the league as it is now:
+  on my active roster (or added in the same recommendation), slot-eligible (`fantasy_positions`
+  count), not on bye, locked players unmoved, adds still free agents, no Out/IR/PUP/Sus/teamless
+  starter unless named in the recommendation's `flagged_starters`, no duplicates. Byes and locks
+  come from the caller: there is no schedule source yet. A rejection is logged in the store and
+  retried once with the message (`recommend_lineup(feedback=...)`); a second rejection, an agent
+  failure, or a rejected no-call pick falls back to `fallback_lineup` (best by projected points
+  under the same rules, ties to current starters), which is validated too — `FallbackInvalid` if
+  even that fails, rather than sending a bad lineup.
 
 ## Daily job
 

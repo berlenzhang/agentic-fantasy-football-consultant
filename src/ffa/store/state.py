@@ -89,6 +89,20 @@ class Recommendation:
     created_at: datetime
 
 
+@dataclass(frozen=True)
+class OutputRejection:
+    """One recommendation ``validate/output.py`` refused, and why."""
+
+    rejection_id: int
+    league_id: str
+    run_id: str
+    agent: str
+    attempt: int
+    payload: Any
+    violations: tuple[Any, ...]
+    created_at: datetime
+
+
 def _utcnow() -> datetime:
     return datetime.now(UTC)
 
@@ -491,6 +505,58 @@ class StateStore:
         query += " ORDER BY recommendation_id DESC LIMIT ?"
         args.append(limit)
         return [_recommendation(row) for row in self._conn.execute(query, args)]
+
+    # -- output rejections -------------------------------------------------------------
+
+    def log_rejection(
+        self,
+        *,
+        league_id: str,
+        run_id: str,
+        agent: str,
+        attempt: int,
+        payload: Any,
+        violations: Sequence[Any],
+    ) -> int:
+        """Record one recommendation that ``validate/output.py`` rejected, and return its id.
+        ``violations`` is JSON-serializable (one object per broken rule). The run must belong
+        to ``league_id``, or the write is rejected, same as :meth:`save_recommendation`."""
+        if attempt < 1:
+            raise ValueError(f"attempt must be at least 1, got {attempt}")
+        cursor = self._conn.execute(
+            "INSERT INTO output_rejections (league_id, run_id, agent, attempt, payload,"
+            " violations, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                league_id,
+                run_id,
+                agent,
+                attempt,
+                _json(payload),
+                _json(list(violations)),
+                _iso(self._now()),
+            ),
+        )
+        assert cursor.lastrowid is not None
+        return cursor.lastrowid
+
+    def rejections_for_run(self, run_id: str) -> list[OutputRejection]:
+        rows = self._conn.execute(
+            "SELECT * FROM output_rejections WHERE run_id = ? ORDER BY rejection_id", (run_id,)
+        )
+        return [_rejection(row) for row in rows]
+
+
+def _rejection(row: sqlite3.Row) -> OutputRejection:
+    return OutputRejection(
+        rejection_id=row["rejection_id"],
+        league_id=row["league_id"],
+        run_id=row["run_id"],
+        agent=row["agent"],
+        attempt=row["attempt"],
+        payload=json.loads(row["payload"]),
+        violations=tuple(json.loads(row["violations"])),
+        created_at=datetime.fromisoformat(row["created_at"]),
+    )
 
 
 def _snapshot(row: sqlite3.Row) -> RosterSnapshot:

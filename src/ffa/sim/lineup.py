@@ -35,7 +35,8 @@ _FLEX_ELIGIBILITY: Mapping[str, frozenset[str]] = {
 Objective = Literal["ev", "win_prob"]
 
 
-def _eligible_positions(slot: str) -> frozenset[str]:
+def eligible_positions(slot: str) -> frozenset[str]:
+    """The positions that may fill ``slot``. An unknown slot name raises ``ValueError``."""
     if slot in _STRICT_SLOTS:
         return frozenset({slot})
     if slot in _FLEX_ELIGIBILITY:
@@ -123,7 +124,7 @@ def _max_value_assignment(
     together are provably optimal for this "assign weighted items, each eligible for a subset
     of slots" problem (a transversal matroid), unlike naive greedy slot-commitment."""
     eligible = {
-        c.player_id: [i for i, slot in enumerate(slots) if c.position in _eligible_positions(slot)]
+        c.player_id: [i for i, slot in enumerate(slots) if c.position in eligible_positions(slot)]
         for c in candidates
     }
     slot_owner: list[str | None] = [None] * len(slots)
@@ -258,9 +259,9 @@ def _hill_climb_win_prob(
         for slot_idx, slot_assignment in enumerate(best):
             if slot_assignment.slot in locked_slots:
                 continue
-            eligible_positions = _eligible_positions(slot_assignment.slot)
+            allowed = eligible_positions(slot_assignment.slot)
             for candidate in bench:
-                if candidate.position not in eligible_positions:
+                if candidate.position not in allowed:
                     continue
                 trial = list(best)
                 trial[slot_idx] = SlotAssignment(slot_assignment.slot, candidate.player_id)
@@ -284,7 +285,7 @@ def _seat_all(
     """A slot for every one of ``player_ids``, or None if no legal way to seat them all exists
     (Kuhn's matching finds one whenever one exists, whatever order it tries players in)."""
     eligible = {
-        pid: [i for i, slot in enumerate(slots) if positions[pid] in _eligible_positions(slot)]
+        pid: [i for i, slot in enumerate(slots) if positions[pid] in eligible_positions(slot)]
         for pid in player_ids
     }
     slot_owner: list[str | None] = [None] * len(slots)

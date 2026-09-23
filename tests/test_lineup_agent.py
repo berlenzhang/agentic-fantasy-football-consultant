@@ -365,3 +365,21 @@ def test_a_recommendation_cannot_claim_a_deviation_without_evidence(
 def test_evidence_without_a_source_url_cannot_exist() -> None:
     with pytest.raises(ValueError, match="rule 4"):
         Evidence(kind="inactive", text="Inactive.", source="x", url=" ", player_id="1")
+
+
+def test_output_validator_feedback_reaches_the_model(lineup_scenario: LineupScenario) -> None:
+    report = scout(lineup_scenario, cover={"m_wr2"})
+    client, messages = client_with(
+        [tool_response(answer(report.top, "no_change_from_projections"))]
+    )
+    recommend_lineup(
+        client,
+        MODEL,
+        report,
+        lineup_scenario.league,
+        lineup_scenario.players,
+        news=[news("m_wr2", "Mine WR Two limited in practice", "monitor")],
+        feedback="- [on_bye] Mine WR One's team (LAR) is on bye",
+    )
+    prompt = messages.calls[0]["messages"][0]["content"]
+    assert "rejected by the output validator" in prompt and "[on_bye]" in prompt

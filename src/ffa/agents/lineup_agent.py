@@ -144,6 +144,9 @@ class LineupRecommendation(BaseModel):
     toss_up: bool  # the recommended lineup is a toss-up with another candidate
     close_calls: list[CloseCallFlag]
     agent_called: bool  # False: nothing could justify a deviation, so no model was asked
+    # Starters kept on purpose despite an Out/IR-type status. validate/output.py rejects any such
+    # starter not named here; nothing in this module names one today.
+    flagged_starters: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _verdict_is_consistent(self) -> "LineupRecommendation":
@@ -164,6 +167,7 @@ def recommend_lineup(
     news: Sequence[ClassifiedNews] = (),
     inactives: Sequence[Evidence] = (),
     weather: Sequence[Evidence] = (),
+    feedback: str | None = None,
 ) -> LineupRecommendation:
     """Choose among ``report.candidates``. ``news`` is the News & Injury agent's output for
     this league (``ignore`` items are dropped here: nothing new); ``inactives`` and ``weather``
@@ -172,9 +176,13 @@ def recommend_lineup(
     Scout ``report`` with ``cover=players_concerned(evidence, ...)``
     (:mod:`ffa.agents.evidence`), so every player the evidence is about has a candidate that
     acts on it. No evidence about any player a candidate would change means no call and the
-    optimizer's pick. Raises :class:`~ffa.agents.base.AgentError` if the model can't produce a valid
-    choice after one repair attempt; callers fall back to the optimizer's pick, as with every
-    other agent.
+    optimizer's pick.
+
+    ``feedback`` is :mod:`ffa.validate.output`'s rejection of a previous answer, shown to the
+    model on its one retry.
+
+    Raises :class:`~ffa.agents.base.AgentError` if the model can't produce a valid choice after
+    one repair attempt; callers fall back to the optimizer's pick, as with every other agent.
     """
     teams = {p: players[p].team if p in players else None for p in report.positions}
     changed = [top_diff(report.top, c) for c in report.candidates[1:]]
@@ -201,7 +209,7 @@ def recommend_lineup(
     answer = client.structured(
         model=model,
         system=SYSTEM_PROMPT,
-        user=_prompt(report, players, evidence),
+        user=_prompt(report, players, evidence, feedback),
         output_model=LineupAgentAnswer,
         max_tokens=2048,
         extra_check=check,
@@ -297,7 +305,10 @@ def _who(player_id: str, players: Mapping[str, Player], positions: Mapping[str, 
 
 
 def _prompt(
-    report: ScoutReport, players: Mapping[str, Player], evidence: Sequence[Evidence]
+    report: ScoutReport,
+    players: Mapping[str, Player],
+    evidence: Sequence[Evidence],
+    feedback: str | None = None,
 ) -> str:
     def names(ids: frozenset[str]) -> str:
         return ", ".join(_who(p, players, report.positions) for p in sorted(ids))
@@ -349,4 +360,12 @@ def _prompt(
         lines.append(f"  {item.text}")
         if item.note:
             lines.append(f"  {item.note}")
+    if feedback:
+        lines += [
+            "",
+            "Your previous recommendation was rejected by the output validator:",
+            feedback,
+            "Choose a candidate that avoids these problems. If none does, answer "
+            "no_change_from_projections.",
+        ]
     return "\n".join(lines)
