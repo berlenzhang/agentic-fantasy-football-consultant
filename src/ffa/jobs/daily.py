@@ -26,13 +26,14 @@ sent and unclaimed if the send fails, per the store's own documented contract.
 """
 
 import logging
-from collections.abc import Sequence
+import re
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
 from ffa.agents.base import AgentClient, AgentError
 from ffa.agents.editor import edit_digest
-from ffa.agents.news_agent import classify_news
+from ffa.agents.news_agent import ClassifiedNews, classify_news
 from ffa.config import Settings
 from ffa.data.news_service import NewsReport, NewsService
 from ffa.data.news_view import items_touching
@@ -40,6 +41,7 @@ from ffa.email.content import Digest, DigestItem, LeagueSection
 from ffa.email.digest import build_message
 from ffa.email.provider import EmailError, EmailProvider, SendResult
 from ffa.http import HttpError
+from ffa.push.provider import Priority, PushError, PushMessage, PushProvider, PushResult
 from ffa.sleeper import SleeperClient
 from ffa.sleeper.models import League, Player, Roster
 from ffa.sleeper.roster_view import build_roster_view
@@ -77,6 +79,47 @@ class DailyOutcome:
 class DailyResult:
     outcomes: list[DailyOutcome]
     sent: SendResult | None  # None: no league had anything to put in an email
+    pushed: PushResult | None = None  # None: no push was due (or none is configured)
+
+
+@dataclass(frozen=True)
+class LeagueContext:
+    """What a job's extra steps get for one league, after the gate and the News agent."""
+
+    league_id: str
+    run_id: str
+    league: League
+    rosters: list[Roster]
+    roster: Roster
+    team_name: str
+    players: Mapping[str, Player]
+    health: HealthReport
+    classified: list[ClassifiedNews]  # the News agent's output this run; [] if it didn't run
+
+
+@dataclass(frozen=True)
+class LeagueExtras:
+    """A job's additions to one league's section, and to the push."""
+
+    action_needed: tuple[DigestItem, ...] = ()
+    watch: tuple[DigestItem, ...] = ()
+    fyi: tuple[DigestItem, ...] = ()
+    notes: tuple[str, ...] = ()
+    push_lines: tuple[str, ...] = ()
+    urgent: bool = False  # something in push_lines needs acting on
+    degraded_flags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class JobOptions:
+    """How :func:`run_daily` differs for the Orchestrator's other jobs. The defaults are the
+    plain daily digest."""
+
+    run_key: str = "daily"  # the store's job_type for this run
+    extras: Callable[[LeagueContext], LeagueExtras] | None = None
+    note: str | None = None  # a banner atop the email
+    push: PushProvider | None = None
+    push_title: str = ""
 
 
 @dataclass(frozen=True)
@@ -123,6 +166,7 @@ class _SectionOutcome:
     section: LeagueSection
     degraded_flags: list[str]
     claimed_keys: list[str]  # dedupe keys newly marked sent; roll back if the send fails
+    extras: LeagueExtras
 
 
 def _build_section(
@@ -135,6 +179,8 @@ def _build_section(
     players: dict[str, Player],
     news_report: NewsReport,
     now: datetime,
+    run_id: str,
+    extras: Callable[[LeagueContext], LeagueExtras] | None,
 ) -> _SectionOutcome:
     """Everything but the run bookkeeping: the League section, its degraded flags, and
     which alert keys were freshly claimed for it."""
@@ -150,6 +196,7 @@ def _build_section(
     action_needed: list[DigestItem] = []
     watch: list[DigestItem] = []
     claimed_keys: list[str] = []
+    classified: list[ClassifiedNews] = []
 
     if health.news_available and league_items:
         try:
@@ -174,16 +221,36 @@ def _build_section(
             agent_note = AGENT_UNAVAILABLE_NOTE
             degraded_flags.append("agent_unavailable")
 
+    added = LeagueExtras()
+    if extras is not None:
+        assert fetch.rosters is not None
+        added = extras(
+            LeagueContext(
+                league_id=lid,
+                run_id=run_id,
+                league=fetch.league,
+                rosters=fetch.rosters,
+                roster=fetch.roster,
+                team_name=fetch.team_name,
+                players=players,
+                health=health,
+                classified=classified,
+            )
+        )
+        degraded_flags.extend(added.degraded_flags)
+
     section = LeagueSection(
         league_id=lid,
         league_name=fetch.league.name,
         team_name=fetch.team_name,
         health=health,
-        action_needed=tuple(action_needed),
-        watch=tuple(watch),
+        action_needed=(*added.action_needed, *action_needed),
+        watch=(*added.watch, *watch),
+        fyi=added.fyi,
+        notes=added.notes,
         agent_note=agent_note,
     )
-    return _SectionOutcome(section, degraded_flags, claimed_keys)
+    return _SectionOutcome(section, degraded_flags, claimed_keys, added)
 
 
 def run_daily(
@@ -196,8 +263,15 @@ def run_daily(
     email: EmailProvider,
     agent_client: AgentClient,
     now: datetime,
+    options: JobOptions | None = None,
 ) -> DailyResult:
-    """Run the full pipeline for every league in ``league_ids`` and send one email."""
+    """Run the full pipeline for every league in ``league_ids`` and send one email.
+
+    ``options`` turns this into one of the Orchestrator's other jobs (``jobs/runner.py``): a
+    different ``run_key`` in the store, extra per-league sections, a banner, and a push sent
+    before the email. A failed push never stops the email; it marks the runs degraded.
+    """
+    options = options if options is not None else JobOptions()
     user = sleeper.get_user(settings.sleeper_username)
     if user is None:
         raise DailyError(f"Sleeper has no user named {settings.sleeper_username!r}")
@@ -215,10 +289,11 @@ def run_daily(
     sections: list[LeagueSection] = []
     pending: list[tuple[str, list[str]]] = []  # (run_id, degraded_flags) awaiting the send
     claimed: list[tuple[str, str]] = []  # (league_id, dedupe_key) to roll back if the send fails
+    league_extras: list[tuple[str, LeagueExtras]] = []  # (league name, extras)
 
     for lid in league_ids:
         data = fetched[lid]
-        run_id = store.start_run(lid, "daily")
+        run_id = store.start_run(lid, options.run_key)
 
         if data.error is not None:
             store.finish_run(run_id, status="failed", degraded_flags=[f"sleeper:{data.error}"])
@@ -248,7 +323,17 @@ def run_daily(
 
         calls_before = len(agent_client.calls)
         outcome = _build_section(
-            lid, data, health, settings, agent_client, store, players, news_report, now
+            lid,
+            data,
+            health,
+            settings,
+            agent_client,
+            store,
+            players,
+            news_report,
+            now,
+            run_id,
+            options.extras,
         )
         used = agent_client.calls[calls_before:]
         if used:
@@ -259,6 +344,7 @@ def run_daily(
             )
 
         claimed.extend((lid, key) for key in outcome.claimed_keys)
+        league_extras.append((outcome.section.league_name, outcome.extras))
         sections.append(outcome.section)
         pending.append((run_id, outcome.degraded_flags))
         status: RunStatus = "degraded" if outcome.degraded_flags else "success"
@@ -270,8 +356,24 @@ def run_daily(
     if not sections:
         return DailyResult(outcomes=outcomes, sent=None)
 
-    digest = Digest(generated_at=now, leagues=tuple(sections))
-    key = f"daily:{now:%Y-%m-%d}:{'-'.join(s.league_id for s in sections)}"
+    pushed: PushResult | None = None
+    if options.push is not None:
+        push_message = _push_message(options, league_extras, now)
+        if push_message is not None:
+            try:
+                pushed = options.push.send(push_message)
+            except PushError as exc:
+                log.warning("%s: push failed: %s", options.run_key, exc)
+                pending = [(run_id, [*flags, "push_failed"]) for run_id, flags in pending]
+                outcomes = [
+                    DailyOutcome(o.league_id, o.run_id, "degraded", "push failed")
+                    if o.status == "success"
+                    else o
+                    for o in outcomes
+                ]
+
+    digest = Digest(generated_at=now, leagues=tuple(sections), note=options.note)
+    key = f"{options.run_key}:{now:%Y-%m-%d}:{'-'.join(s.league_id for s in sections)}"
     message = build_message(
         digest, sender=settings.email_from, to=settings.email_to, idempotency_key=key
     )
@@ -292,4 +394,27 @@ def run_daily(
 
     for run_id, degraded_flags in pending:
         store.finish_run(run_id, degraded_flags=degraded_flags)
-    return DailyResult(outcomes=outcomes, sent=result)
+    return DailyResult(outcomes=outcomes, sent=result, pushed=pushed)
+
+
+def _push_message(
+    options: JobOptions, league_extras: Sequence[tuple[str, LeagueExtras]], now: datetime
+) -> PushMessage | None:
+    """One notification covering every league that had something to say, or None."""
+    lines: list[str] = []
+    urgent = False
+    for name, extras in league_extras:
+        if not extras.push_lines:
+            continue
+        lines.extend(f"{name}: {line}" for line in extras.push_lines)
+        urgent = urgent or extras.urgent
+    if not lines:
+        return None
+    priority: Priority = "urgent" if urgent else "default"
+    key = re.sub(r"[^A-Za-z0-9_-]", "-", f"{options.run_key}-{now:%Y%m%d}")[:64]
+    return PushMessage(
+        title=options.push_title or "Fantasy football",
+        body="\n".join(lines),
+        key=key,
+        priority=priority,
+    )

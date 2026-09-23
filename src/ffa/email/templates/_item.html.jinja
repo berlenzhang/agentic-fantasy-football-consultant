@@ -7,6 +7,6 @@
   <p class="item-detail">{{ item.detail }}</p>
   <p class="item-sources">
     Source{{ "s" if item.sources|length > 1 else "" }}:
-    {% for url in item.sources %}<a href="{{ url }}">{{ url }}</a>{% if not loop.last %}, {% endif %}{% endfor %}
+    {% for url in item.sources %}{% if url.startswith(("https://", "http://")) %}<a href="{{ url }}">{{ url }}</a>{% else %}{{ url }}{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
   </p>
 </div>

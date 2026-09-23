@@ -58,6 +58,15 @@ class Settings(BaseSettings):
     email_from: str = "ffa <onboarding@resend.dev>"
     healthcheck_url: str = ""
 
+    # Urgent pushes (Sunday pre-kickoff, live leverage) via ntfy. On public ntfy.sh anyone who
+    # knows the topic can read it: pick a long random one, or use a token on a reserved topic.
+    ntfy_server: str = "https://ntfy.sh"
+    ntfy_topic: str = ""
+    ntfy_token: str = ""
+    # Sunday/Monday: while games are on, recommend which not-yet-started starter to swap for a
+    # bench player to chase a deficit (sim/leverage.py). Off unless turned on.
+    live_leverage: bool = False
+
     timezone: str = Field(default="America/New_York")
 
     # Where HTTP response caches live; safe to delete at any time.

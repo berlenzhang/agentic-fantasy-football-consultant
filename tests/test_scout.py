@@ -325,3 +325,11 @@ def test_unavailable_players_come_from_sleepers_own_statuses() -> None:
         roster_id=1, league_id="1", players=list(players), reserve=["ir"], starters=["ok"]
     )
     assert unavailable_players(players, [roster]) == {"out", "sus", "cut", "ir"}
+
+
+def test_locked_players_stay_exactly_where_they_are(lineup_scenario: LineupScenario) -> None:
+    # m_wr2 is starting and his game has kicked off; m_wr4 is on the bench and his has too
+    report = scout(lineup_scenario, locked={"m_wr2", "m_wr4"}, cover={"m_wr2", "m_wr4"})
+    for candidate in report.candidates:
+        assert ("WR", "m_wr2") in {(a.slot, a.player_id) for a in candidate.assignments}
+        assert "m_wr4" not in candidate.starters

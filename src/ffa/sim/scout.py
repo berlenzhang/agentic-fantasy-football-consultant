@@ -272,6 +272,7 @@ def scout_matchup(
     residuals: Mapping[str, Sequence[float]],
     unavailable: Collection[str] = frozenset(),
     cover: Collection[str] = frozenset(),
+    locked: Collection[str] = frozenset(),
     config: ScoutConfig | None = None,
     n: int = 10_000,
     rng: np.random.Generator | None = None,
@@ -288,6 +289,9 @@ def scout_matchup(
     that lineup didn't already make the cut. A late scratch's best replacement lineup can rank
     well below the top few on projections alone; without this, whoever chooses among the
     candidates would have no legal way to act on the news. Candidate ids stay in rank order.
+
+    ``locked`` are my players whose games have already kicked off: every candidate keeps each
+    of them exactly where the current lineup has him (starting in his slot, or on the bench).
     """
     config = config if config is not None else ScoutConfig()
     rng = rng if rng is not None else np.random.default_rng()
@@ -332,7 +336,19 @@ def scout_matchup(
     my_starters = _starters_by_slot(mine, slots)
     my_roster: list[RosterCandidate] = []
     for player_id in mine.players:
-        if modeled(player_id):
+        if player_id in locked and modeled(player_id):
+            pinned = slots[my_starters.index(player_id)] if player_id in my_starters else None
+            my_roster.append(
+                RosterCandidate(
+                    player_id,
+                    position(player_id) or "?",
+                    points.get(player_id, 0.0),
+                    tuple(residuals.get(player_id, ())),
+                    locked=True,
+                    locked_slot=pinned,
+                )
+            )
+        elif modeled(player_id):
             my_roster.append(
                 _candidate(
                     player_id,

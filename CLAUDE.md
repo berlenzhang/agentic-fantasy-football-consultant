@@ -15,6 +15,7 @@ src/ffa/
   agents/    agents that interpret information and prioritize
   validate/  guardrails on agent output
   email/     digest rendering and delivery
+  push/      urgent phone notifications (ntfy)
   jobs/      scheduled pipelines and healthchecks
 ```
 
@@ -93,7 +94,8 @@ Verified against the live API, not just the docs (`src/ffa/sleeper/`):
 
 - Read-only. Limit is ~1000 requests/minute; `SleeperClient` throttles itself to 2/second.
 - `/players/nfl` is ~2.5MB gzipped (~12k entries) and should be fetched at most once
-  a day; it is cached for 24h and served stale if Sleeper is down.
+  a day; it is cached for 24h and served stale if Sleeper is down. The one exception: the Sunday
+  pre-kickoff run re-pulls it (a few times a Sunday), so an inactive reads as Out.
 - An unknown *user* is HTTP 200 with a JSON `null`; an unknown *league* is a 404.
   404 bodies are HTML or `null`: never parse an error body.
 - Responses are wider and nullier than the docs show: list/dict fields arrive as
@@ -350,6 +352,37 @@ a failed run, never emailed, because the gate already said there is nothing safe
 - **Dedupe**: only news the News agent kept is checked against `alerts_sent`, keyed by player and
   the article's own URL (`f"news:{player_id}:{url}"`) — claimed with `mark_sent` before the send
   and rolled back with `unmark_sent` if it fails, per the store's documented contract.
+
+## Orchestrator
+
+`ffa orchestrate --trigger morning|poll` is what GitHub Actions runs. `jobs/orchestrator.py` is pure
+planning over `now`, `/state/nfl` (season, and whether it's the regular season or playoffs), and the
+nflverse schedule (`data/schedule.py`: kickoffs in Eastern time, roofs, venues, byes, locks); the week
+comes from the schedule, not `/state/nfl`. A `Plan` names its job, its steps, and so which agents run.
+
+- **morning** (`daily.yml`, 7am local): daily (News + Editor); Tuesday `waiver_prep` (+ Sleeper
+  trending adds that are free agents here); Wednesday-Friday `lock_reminder` (+ Matchup Scout and
+  Lineup agent, + which of your players lock before Sunday); Monday `monday_recap` (+ the week's score
+  and who's left). Out of season, always daily.
+- **poll** (`gameday.yml`, every 15 minutes Sunday/Monday night): Sunday `pregame` when a kickoff slate
+  is T-105 to T-75 (kickoffs within 30 minutes are one slate), `pregame_backup` at T-75 to T-45 if the
+  slate's run didn't succeed for every league. Both share `Plan.run_key` (`pregame@<UTC kickoff>`) in
+  the runs table, which is how a slate counts as handled. Pre-kickoff re-pulls Sleeper statuses, gets
+  Open-Meteo forecasts for outdoor games, re-runs News and the Lineup agent, and sends an ntfy push
+  before the email (urgent when a lineup change is recommended). It does nothing, and records nothing,
+  when none of your players are in the slate. Optional `live_leverage` (`LIVE_LEVERAGE=true`): code
+  only (`sim/leverage.py`), a push when a swap of not-yet-started players adds at least 3 points of
+  win probability while you're trailing, once per (week, swap).
+- `jobs/runner.py` carries a plan out through `run_daily` with `JobOptions` (store `run_key`, per-league
+  `LeagueExtras` from `jobs/steps.py`, a banner, push). A failed push never stops the email; it marks
+  runs degraded. Digest sources that aren't URLs (a projections file, the simulation) render as text.
+- Weather (`data/weather.py`) is the one fetch without `RobotsGate`: Open-Meteo's API host disallows
+  everything in robots.txt while its terms invite API use; the owner chose to treat it as an API
+  (docs/news_sources.md). Only *notable* forecasts (heuristic thresholds) become Lineup-agent evidence.
+- ntfy (`push/ntfy.py`) has no idempotency key; `X-Sequence-ID` (the push's `key`) makes a resend
+  replace the notification instead of adding one. `NTFY_TOPIC` unset means no push, email still sent.
+- Byes and locks come from the schedule; there is no live game status, so "in progress" is wall-clock
+  time since kickoff (`GAME_LENGTH`).
 
 ## Tests
 

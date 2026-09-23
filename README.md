@@ -34,6 +34,8 @@ uv run ffa advise                            # generate recommendations
 uv run ffa send-email --dry-run              # render the digest (not yet wired to real recommendations)
 uv run ffa email-test --dry-run              # send a sample digest, to preview the templates
 uv run ffa daily --dry-run                   # ingest, gate, News + Editor agents, email (real, wired)
+uv run ffa orchestrate --trigger morning --dry-run  # today's job: daily/waiver prep/lock reminder/recap
+uv run ffa orchestrate --trigger poll --dry-run     # game day: T-90 pre-kickoff (+backup), live leverage
 uv run ffa healthcheck-test --fail           # ping Healthchecks.io directly, to test alerting
 ```
 
@@ -114,10 +116,19 @@ it is built in-house here (rule 2), and none of it is wired into a CLI command y
 
 ## Automation (GitHub Actions)
 
-`.github/workflows/daily.yml` runs `ffa daily` on a schedule; `daily-backup.yml` runs it again
-two hours later, but only for a league whose primary run today didn't record success (see
-`--skip-if-succeeded-today` below). Both are ordinary GitHub Actions cron jobs — no server to
-run yourself.
+`.github/workflows/daily.yml` runs `ffa orchestrate --trigger morning` on a schedule, which
+picks the day's job (daily; Tuesday waiver prep; Wednesday-Friday lock reminder; Monday recap);
+`daily-backup.yml` runs it again two hours later, but only for a league whose primary run today
+didn't record success (see `--skip-if-succeeded-today` below). `gameday.yml` runs
+`ffa orchestrate --trigger poll` every 15 minutes through Sunday and Monday night: the Sunday
+pre-kickoff run at T-90 for each kickoff slate (ntfy push plus email), its backup 30 minutes
+later if it didn't succeed, and live leverage when `LIVE_LEVERAGE=true`. All are ordinary GitHub
+Actions cron jobs — no server to run yourself. Add `NTFY_TOPIC` (and optionally `NTFY_TOKEN`,
+`LIVE_LEVERAGE`) as repository secrets for pushes.
+
+**Projections on Actions.** The lineup steps read `PROJECTIONS_DIR` (default
+`data/projections/`), whose CSVs are gitignored, so a runner has none unless you arrange it.
+Without them, each league's section says the lineup wasn't checked.
 
 **Daylight saving.** GitHub Actions cron is UTC-only, so each workflow schedules *two* UTC
 times a DST-shift apart (e.g. 11:00 and 12:00 UTC for a 7:00am `America/New_York` target) and
@@ -194,9 +205,10 @@ too, but standalone — neither feeds `daily` yet. `ffa.sim.simulate`/`ffa.sim.l
 Carlo matchup simulation and lineup optimization) are built and tested as a library but have no
 CLI command yet. `sync`, `simulate`, `advise`, and `send-email` are still placeholders;
 `simulate` is what will eventually call `ffa.sim.simulate`/`ffa.sim.lineup` on real
-league/roster data. `daily` runs the real digest pipeline directly (see CLAUDE.md's "Daily job"
-section) until these commands exist. GitHub Actions runs it on a schedule with a DST-safe
-gate, a backup run, and Healthchecks.io alerting — see "Automation" above.
+league/roster data. `orchestrate` (see CLAUDE.md's "Orchestrator" section) runs the digest
+pipeline plus each day's job — including the Matchup Scout and Lineup agent on lock-reminder and
+pre-kickoff runs — and is what GitHub Actions runs, with a DST-safe gate, backup runs, and
+Healthchecks.io alerting — see "Automation" above.
 
 The discrepancy check originally planned alongside the scoring calculator (comparing an
 imported projection's points against Sleeper's own) is on hold: no verified source of

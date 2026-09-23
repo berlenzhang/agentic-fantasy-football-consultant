@@ -63,6 +63,13 @@ jobs:
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
           HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
+          LINEUP_AGENT_MODEL: ${{ secrets.LINEUP_AGENT_MODEL }}
+          SCOUT_FAVORITE_THRESHOLD: ${{ secrets.SCOUT_FAVORITE_THRESHOLD }}
+          SCOUT_UNDERDOG_THRESHOLD: ${{ secrets.SCOUT_UNDERDOG_THRESHOLD }}
+          NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          LIVE_LEVERAGE: ${{ secrets.LIVE_LEVERAGE }}
           TIMEZONE: ${{ secrets.TIMEZONE }}
           DATA_DIR: ${{ github.workspace }}/state-data
         run: |
@@ -73,9 +80,9 @@ jobs:
             GATE=""
           fi
           if [ "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}" = "true" ]; then
-            uv run ffa daily $GATE --skip-if-succeeded-today --dry-run
+            uv run ffa orchestrate --trigger morning $GATE --skip-if-succeeded-today --dry-run
           else
-            uv run ffa daily $GATE --skip-if-succeeded-today
+            uv run ffa orchestrate --trigger morning $GATE --skip-if-succeeded-today
           fi
 
       - name: Persist state DB to the state branch

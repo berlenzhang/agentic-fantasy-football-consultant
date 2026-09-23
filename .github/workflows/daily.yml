@@ -1,5 +1,9 @@
 name: ffa daily digest
 
+# `ffa orchestrate --trigger morning` picks the day's job (src/ffa/jobs/orchestrator.py): daily,
+# Tuesday waiver prep, Wednesday-Friday lock reminder, or Monday recap. Game-day runs (Sunday
+# pre-kickoff and its backup, live leverage) come from gameday.yml.
+
 # Cron is UTC-only and has no idea about daylight saving. The two schedules below bracket a
 # 7:00am America/New_York target (the repo's default TIMEZONE — see .env.example) across both
 # of the UTC offsets that local time can be: EDT (UTC-4, most of the year) and EST (UTC-5, early
@@ -67,6 +71,13 @@ jobs:
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
           HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
+          LINEUP_AGENT_MODEL: ${{ secrets.LINEUP_AGENT_MODEL }}
+          SCOUT_FAVORITE_THRESHOLD: ${{ secrets.SCOUT_FAVORITE_THRESHOLD }}
+          SCOUT_UNDERDOG_THRESHOLD: ${{ secrets.SCOUT_UNDERDOG_THRESHOLD }}
+          NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          LIVE_LEVERAGE: ${{ secrets.LIVE_LEVERAGE }}
           TIMEZONE: ${{ secrets.TIMEZONE }}
           DATA_DIR: ${{ github.workspace }}/state-data
         run: |
@@ -78,9 +89,9 @@ jobs:
             GATE=""
           fi
           if [ "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}" = "true" ]; then
-            uv run ffa daily $GATE --dry-run
+            uv run ffa orchestrate --trigger morning $GATE --dry-run
           else
-            uv run ffa daily $GATE
+            uv run ffa orchestrate --trigger morning $GATE
           fi
 
       # Runs even if the job above failed, so a partially-completed run's alert dedupe state

@@ -15,6 +15,9 @@ treated as disallowing everything, so the source is skipped rather than fetched.
 | NFL injury report via nflverse | yes, switchable | GitHub REST API | A third party's republication; see below. |
 | RSS feeds in `config/news_feeds.yaml` | yes | the feed URLs | Verified working 2026-09-21. |
 | nflverse weekly player stats (actual, not projected) | yes | GitHub REST API | Same repo as the injury report; see below. Feeds `ffa.sim.variance`, not news. |
+| nflverse game schedule | yes | GitHub REST API | Same repo and route; see below. Feeds the Orchestrator (kickoffs, byes, locks). |
+| Open-Meteo forecasts | yes | its documented API, **not** robots-gated | `robots.txt` disallows everything; the terms invite API use. See below. |
+| ntfy.sh (push) | yes, outbound only | its publish API | We send notifications; nothing is fetched. See below. |
 
 ## The official NFL injury report
 
@@ -121,3 +124,52 @@ Known feed quirks handled in `src/ffa/data/rss.py`:
 capitalized word that is also a surname (for example "All") can match a player when his team is named;
 and an item about a player only through an opposing team's name scores near the cut-off.
 `injury_status` values are shown as Sleeper gives them; the meaning of `NA` is not documented.
+
+## nflverse game schedule
+
+Used by `src/ffa/data/schedule.py`. Checked on 2026-09-23.
+
+- **Where.** The `schedules` release of nflverse/nflverse-data, asset `games.csv` (one row per game
+  since 1999; the 2026 file had all 272 regular-season games). Same repository, license caveat, and
+  route as the injury report above: GitHub's REST API, never the robots-disallowed
+  `/releases/download/` URL, with redirects robots-checked hop by hop.
+- **Fields used.** `season`, `week`, `game_type`, `gameday` + `gametime` (US Eastern wall-clock
+  time), `away_team`/`home_team` (`LA` normalized to `LAR`), `roof` (`outdoors`, `dome`, `closed`,
+  `open`, or blank when not yet known), `stadium_id`, `stadium`.
+- **Quirk.** A relocated "home" game can keep the home team's usual `stadium_id` (the 2026 file
+  lists a Jaguars game at Tottenham Hotspur Stadium as `JAX00`), so `data/stadiums.py` looks venues up
+  by name first.
+- **Staleness.** Cached 6 hours and served stale if GitHub is down: kickoff times move rarely.
+
+## Open-Meteo (weather)
+
+Used by `src/ffa/data/weather.py` for outdoor games on the Sunday pre-kickoff run. Checked on
+2026-09-23.
+
+- **robots.txt.** `https://api.open-meteo.com/robots.txt` (and `customer-api.open-meteo.com`)
+  is `User-agent: *` / `Disallow: /`. So is `api.weather.gov`'s, the other keyless option.
+- **Terms.** Open-Meteo's terms of use offer the free API for non-commercial use: fewer than
+  10,000 calls a day (5,000 an hour, 600 a minute), under CC BY 4.0, which requires attribution.
+  We make a handful of calls per pre-kickoff run and credit "Weather data by Open-Meteo.com
+  (CC BY 4.0)" wherever a forecast is shown.
+- **Decision (the repo owner's, 2026-09-23).** Treat it as a documented API whose terms invite
+  programmatic calls, like Sleeper's API and GitHub's REST API, reading its robots.txt as keeping
+  search crawlers off API URLs. It is therefore called **without** `RobotsGate`, the one exception
+  in this package. Web pages and feeds are still always robots-checked. If Open-Meteo's terms
+  change, or this reading is reconsidered, turn weather off rather than keep calling it.
+- **Venues.** Coordinates are hand-entered in `src/ffa/data/stadiums.py`; an unlisted venue
+  gets no forecast (reported in the email), never a guess.
+
+## ntfy (push notifications)
+
+Used by `src/ffa/push/ntfy.py`. Checked on 2026-09-23. Outbound only: we publish to a topic.
+
+- **Terms.** ntfy.sh's terms of service (last updated January 26, 2026) forbid spam, malware,
+  abuse, and messages to recipients who haven't consented. One person notifying themselves is
+  none of those.
+- **Privacy.** On public ntfy.sh, anyone who knows a topic's name can subscribe to it. Use a
+  long random `NTFY_TOPIC`, or reserve a topic and set `NTFY_TOKEN`.
+- **Duplicates.** ntfy has no idempotency key. Messages published with the same `X-Sequence-ID`
+  replace each other on the phone (confirmed live, JSON publishing included), so a retried or
+  repeated send shows as one notification.
+

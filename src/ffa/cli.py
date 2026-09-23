@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import typer
 
 from ffa.agents.base import AgentClient
-from ffa.config import get_settings
+from ffa.config import Settings, get_settings
 from ffa.data.csv_projections import import_projections_dir, import_projections_file
 from ffa.data.feeds_config import ConfigError
 from ffa.data.matching import MIN_CONFIDENCE, Matcher
@@ -23,6 +23,8 @@ from ffa.data.news_service import NewsService
 from ffa.data.news_view import items_touching, render_news
 from ffa.data.nflverse_stats import NflverseStatsSource
 from ffa.data.projections import ProjectionError
+from ffa.data.schedule import Game, NflverseScheduleSource
+from ffa.data.weather import OpenMeteoClient
 from ffa.email.digest import build_message, sample_digest
 from ffa.email.dryrun import DEFAULT_OUT_DIR, FileProvider
 from ffa.email.provider import EmailError, EmailProvider
@@ -30,9 +32,15 @@ from ffa.email.resend import ResendProvider
 from ffa.http import HttpError
 from ffa.jobs.daily import DailyError, run_daily
 from ffa.jobs.healthcheck import HealthcheckClient
+from ffa.jobs.orchestrator import Plan, Trigger, plan_morning, plan_poll
+from ffa.jobs.runner import RunOutcome, Services, execute
 from ffa.jobs.schedule_gate import TargetTime, is_target_window, parse_local_time
+from ffa.push.dryrun import FilePushProvider
+from ffa.push.ntfy import NtfyProvider
+from ffa.push.provider import PushProvider
 from ffa.sim.variance import DEFAULT_MIN_SAMPLE, compute_distribution_params
 from ffa.sleeper import SleeperClient
+from ffa.sleeper.models import NflState
 from ffa.sleeper.roster_view import build_roster_view, render_roster
 from ffa.store.state import StateStore
 
@@ -60,14 +68,16 @@ def _resolve_leagues(league_id: list[str] | None) -> list[str]:
     return leagues
 
 
-def _already_succeeded_today(store: StateStore, league_id: str, midnight_local: datetime) -> bool:
-    """Has ``league_id`` already had a non-failed ``daily`` run since local midnight?
+def _already_succeeded_today(
+    store: StateStore, league_id: str, midnight_local: datetime, job_type: str = "daily"
+) -> bool:
+    """Has ``league_id`` already had a non-failed ``job_type`` run since local midnight?
 
     Used by ``--skip-if-succeeded-today`` (a backup run): a run that is still ``running``
     (killed mid-flight, never reaching ``finish_run``) does not count, so a genuinely stuck
     primary run is retried rather than mistaken for a success.
     """
-    run = store.latest_run(league_id, job_type="daily")
+    run = store.latest_run(league_id, job_type=job_type)
     if run is None or run.started < midnight_local.astimezone(UTC):
         return False
     return run.status in ("success", "degraded")
@@ -107,6 +117,26 @@ def state_store() -> StateStore:
 def agent_client(*, already_spent_usd: float) -> AgentClient:
     """The live Anthropic-backed agent client. A seam so tests can swap in a fake one."""
     return AgentClient.from_settings(get_settings(), already_spent_usd=already_spent_usd)
+
+
+def schedule_source(*, refresh: bool = False) -> NflverseScheduleSource:
+    """The live nflverse schedule client. A seam so tests can swap in a fixture-backed one."""
+    return NflverseScheduleSource.from_settings(get_settings(), refresh=refresh)
+
+
+def weather_client() -> OpenMeteoClient:
+    """The live Open-Meteo client. A seam so tests can swap in a fixture-backed one."""
+    return OpenMeteoClient.from_settings(get_settings())
+
+
+def push_provider(*, dry_run: bool, out_dir: Path = DEFAULT_OUT_DIR) -> PushProvider | None:
+    """Where pushes go: a file on a dry run, ntfy when NTFY_TOPIC is set, else nowhere."""
+    if dry_run:
+        return FilePushProvider(out_dir)
+    settings = get_settings()
+    if not settings.ntfy_topic:
+        return None
+    return NtfyProvider.from_settings(settings)
 
 
 def healthcheck_client() -> HealthcheckClient:
@@ -634,6 +664,221 @@ def daily(
             hc.ping_fail()
             raise typer.Exit(1)
         hc.ping_success()
+
+
+@app.command()
+def orchestrate(
+    trigger: Annotated[
+        str,
+        typer.Option(
+            help=(
+                "morning: the once-a-day run (daily, Tuesday waiver prep, Wed-Fri lock reminder, "
+                "Monday recap). poll: the game-day check (Sunday pre-kickoff at T-90 and its "
+                "backup, live leverage), which usually has nothing to do."
+            )
+        ),
+    ] = "morning",
+    league_id: LeagueOption = None,
+    dry_run: Annotated[
+        bool, typer.Option(help="Write the email and push to out/ instead of sending them.")
+    ] = False,
+    refresh: Annotated[
+        bool, typer.Option("--refresh", help="Ignore cached responses and re-fetch.")
+    ] = False,
+    if_local_time: Annotated[
+        str | None,
+        typer.Option("--if-local-time", help="morning only: same DST gate as `ffa daily`."),
+    ] = None,
+    window_minutes: Annotated[
+        int, typer.Option(help="Minutes either side of --if-local-time that still match.")
+    ] = 20,
+    skip_if_succeeded_today: Annotated[
+        bool,
+        typer.Option(
+            "--skip-if-succeeded-today",
+            help="morning only: drop leagues whose run of today's job already succeeded.",
+        ),
+    ] = False,
+) -> None:
+    """Decide what today's (or right now's) job is, and run it.
+
+    Advisory only: this reads Sleeper, the schedule, news, and weather, and sends an email
+    and/or a push. It never touches a roster, waiver, or trade.
+    """
+    if trigger != "morning" and trigger != "poll":
+        raise typer.BadParameter("--trigger must be morning or poll")
+    settings = get_settings()
+    if not settings.sleeper_username:
+        raise typer.BadParameter("SLEEPER_USERNAME is not set.")
+    if not settings.anthropic_api_key:
+        raise typer.BadParameter("ANTHROPIC_API_KEY is not set.")
+    if not dry_run and not (settings.email_to and settings.resend_api_key):
+        raise typer.BadParameter("EMAIL_TO and RESEND_API_KEY must be set, or pass --dry-run.")
+    leagues = _resolve_leagues(league_id)
+    try:
+        tz = ZoneInfo(settings.timezone)
+    except ZoneInfoNotFoundError as exc:
+        raise typer.BadParameter(f"TIMEZONE {settings.timezone!r} is not a valid zone.") from exc
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+
+    now = _utcnow()
+    morning = trigger == "morning"
+    if morning and if_local_time is not None:
+        try:
+            target = parse_local_time(if_local_time)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        if not is_target_window(now, settings.timezone, TargetTime(target, window_minutes)):
+            typer.echo(
+                f"local time is {now.astimezone(tz):%H:%M} ({settings.timezone}), outside the "
+                f"{if_local_time} ±{window_minutes}m window; nothing to do here."
+            )
+            return
+    midnight_local = datetime.combine(now.astimezone(tz).date(), time.min, tzinfo=tz)
+
+    with healthcheck_client() as hc, state_store() as store:
+        # A poll pings nothing: its cadence isn't regular enough for a liveness check, and the
+        # morning run's ping already proves the job runs at all.
+        def fail(message: str, exc: Exception) -> typer.Exit:
+            typer.echo(f"error: {message}", err=True)
+            if morning:
+                hc.ping_fail()
+            return typer.Exit(1)
+
+        try:
+            with sleeper_client(refresh=refresh) as sleeper:
+                state = sleeper.get_nfl_state()
+            with schedule_source(refresh=refresh) as schedule:
+                games: list[Game] = schedule.fetch(season=int(state.season))
+        except (HttpError, SourceError) as exc:
+            if not morning:
+                raise fail(f"can't plan a game-day poll without the schedule: {exc}", exc) from exc
+            typer.echo(f"warning: schedule unavailable ({exc}); planning without it", err=True)
+            games = []
+
+        plans = _plans(
+            "morning" if morning else "poll",
+            now,
+            settings.timezone,
+            state,
+            games,
+            store,
+            leagues,
+            settings.live_leverage,
+        )
+        if not plans:
+            typer.echo(f"{trigger}: nothing to do right now.")
+            return
+
+        for plan in plans:
+            run_leagues = leagues
+            if morning and skip_if_succeeded_today:
+                run_leagues = [
+                    lid
+                    for lid in leagues
+                    if not _already_succeeded_today(store, lid, midnight_local, plan.run_key)
+                ]
+                if not run_leagues:
+                    typer.echo(f"{plan.job}: every league already succeeded today.")
+                    hc.ping_success()
+                    return
+            typer.echo(f"{plan.reason} (week {plan.week}; runs: {', '.join(sorted(plan.steps))})")
+            spent = store.spend_since(midnight_local.astimezone(UTC))
+            try:
+                outcome = _run_plan(plan, settings, run_leagues, store, games, spent, dry_run, now)
+            except (DailyError, EmailError) as exc:
+                raise fail(str(exc), exc) from exc
+            except HttpError as exc:
+                raise fail(f"Sleeper request failed: {exc} ({exc.url})", exc) from exc
+            if _report(outcome, dry_run) and morning:
+                hc.ping_fail()
+                raise typer.Exit(1)
+        if morning:
+            hc.ping_success()
+
+
+def _plans(
+    trigger: Trigger,
+    now: datetime,
+    timezone: str,
+    state: NflState,
+    games: list[Game],
+    store: StateStore,
+    leagues: list[str],
+    live_leverage: bool,
+) -> list[Plan]:
+    if trigger == "morning":
+        return [plan_morning(now, timezone=timezone, state=state, games=games)]
+
+    def handled(run_key: str) -> bool:
+        for lid in leagues:
+            run = store.latest_run(lid, job_type=run_key)
+            if run is None or run.status not in ("success", "degraded"):
+                return False
+        return True
+
+    return plan_poll(now, state=state, games=games, handled=handled, live_leverage=live_leverage)
+
+
+def _run_plan(
+    plan: Plan,
+    settings: Settings,
+    leagues: list[str],
+    store: StateStore,
+    games: list[Game],
+    spent: float,
+    dry_run: bool,
+    now: datetime,
+) -> RunOutcome:
+    agent = agent_client(already_spent_usd=spent)
+    email = email_provider(dry_run=dry_run)
+    push = push_provider(dry_run=dry_run) if "push" in plan.steps else None
+    if "push" in plan.steps and push is None:
+        typer.echo("warning: NTFY_TOPIC is not set; no push will be sent", err=True)
+    weather = weather_client() if "weather" in plan.steps else None
+    # The pre-kickoff run re-pulls Sleeper's player file (normally once a day) so a player
+    # ruled out this morning reads as Out, not as yesterday's status.
+    fresh = "inactives" in plan.steps
+    try:
+        with sleeper_client(refresh=fresh) as sleeper, news_service(refresh=fresh) as news:
+            services = Services(
+                sleeper=sleeper,
+                news=news,
+                store=store,
+                email=email,
+                agent_client=agent,
+                push=push,
+                weather=weather,
+            )
+            return execute(plan, settings, leagues, services, games, now)
+    finally:
+        email.close()
+        if push is not None:
+            push.close()
+        if weather is not None:
+            weather.close()
+
+
+def _report(outcome: RunOutcome, dry_run: bool) -> bool:
+    """Print what happened; True if anything failed."""
+    if outcome.skipped:
+        typer.echo(f"skipped: {outcome.skipped}")
+        return False
+    failed = False
+    if outcome.daily is not None:
+        for o in outcome.daily.outcomes:
+            note = f" ({o.reason})" if o.reason else ""
+            typer.echo(f"{o.league_id}: {o.status}{note}")
+            failed = failed or o.status == "failed"
+        verb = "written to" if dry_run else "sent via"
+        if outcome.daily.pushed is not None:
+            typer.echo(f"push {verb} {outcome.daily.pushed.provider}")
+        if outcome.daily.sent is not None:
+            typer.echo(f"digest {verb} {outcome.daily.sent.provider}")
+    for lev in outcome.leverage:
+        typer.echo(f"{lev.league_id}: {lev.status} {lev.line or lev.reason or 'no swap'}")
+        failed = failed or lev.status == "failed"
+    return failed
 
 
 @app.command(name="healthcheck-test")

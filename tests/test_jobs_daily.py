@@ -21,8 +21,10 @@ from ffa.agents.base import AgentClient
 from ffa.config import Settings
 from ffa.data.news import NewsItem
 from ffa.data.news_service import NewsReport
+from ffa.email.content import DigestItem
 from ffa.email.provider import EmailError, OutboundEmail, SendResult
-from ffa.jobs.daily import DailyError, run_daily
+from ffa.jobs.daily import DailyError, JobOptions, LeagueContext, LeagueExtras, run_daily
+from ffa.push.provider import PushError, PushMessage, PushResult
 from ffa.sleeper import SleeperClient
 from ffa.store.state import StateStore
 from ffa.validate.gate import SLEEPER_INJURIES
@@ -181,6 +183,7 @@ def run(
     already_spent: float = 0.0,
     email: FakeEmail | None = None,
     store: StateStore | None = None,
+    options: JobOptions | None = None,
 ) -> tuple[Any, StateStore, FakeEmail, AgentClient]:
     items = news_items if news_items is not None else [news_item("Nacua ruled out")]
     report = NewsReport(
@@ -200,6 +203,7 @@ def run(
         email=the_email,
         agent_client=the_agent,
         now=NOW,
+        options=options,
     )
     return result, the_store, the_email, the_agent
 
@@ -325,3 +329,103 @@ def test_a_league_with_no_roster_for_the_user_is_failed_and_excluded_from_the_em
     (outcome,) = result.outcomes
     assert outcome.status == "failed"
     assert result.sent is None and email.sent is None
+
+
+# -- the Orchestrator's options: run key, extra sections, banner, push -------------------------
+
+
+class FakePush:
+    name = "fake-push"
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.sent: list[PushMessage] = []
+
+    def send(self, message: PushMessage) -> PushResult:
+        if self.fail:
+            raise PushError("simulated push failure", provider=self.name)
+        self.sent.append(message)
+        return PushResult(self.name, "p1")
+
+    def close(self) -> None:
+        pass
+
+
+LINEUP_ITEM = DigestItem(
+    headline="Start Bench Guy; bench Puka Nacua",
+    detail="He was ruled out.",
+    sources=("https://example.com/a", "projections: consensus.csv"),
+)
+
+
+def pregame(extras: LeagueExtras, push: FakePush | None) -> JobOptions:
+    return JobOptions(
+        run_key="pregame@2026-09-27T17:00Z",
+        extras=lambda _ctx: extras,
+        note="Pre-kickoff check: LAC at BUF, Sun 1:00 PM ET",
+        push=push,
+        push_title="Lineup check before kickoff",
+    )
+
+
+def test_a_job_records_its_own_run_key_and_adds_its_sections(sleeper: SleeperClient) -> None:
+    seen: list[LeagueContext] = []
+
+    def extras(ctx: LeagueContext) -> LeagueExtras:
+        seen.append(ctx)
+        return LeagueExtras(action_needed=(LINEUP_ITEM,), notes=("Weather wasn't checked.",))
+
+    options = JobOptions(run_key="lock_reminder", extras=extras, note="Thursday game tonight")
+    _, store, email, _ = run(
+        sleeper, agent_replies=[ACT_NOW_CLASSIFICATION, EDITOR_REPLY], options=options
+    )
+    assert store.latest_run(LID, job_type="lock_reminder") is not None
+    assert store.latest_run(LID, job_type="daily") is None
+    # the extra step saw the News agent's classification, before any email dedupe
+    assert [c.action for c in seen[0].classified] == ["act_now"]
+    assert email.sent is not None
+    assert "Start Bench Guy; bench Puka Nacua" in email.sent.text
+    assert "Note: Weather wasn't checked." in email.sent.text
+    assert "Thursday game tonight" in email.sent.text
+    # a plain-label source is text, never a link
+    assert "projections: consensus.csv" in email.sent.html
+    assert 'href="projections: consensus.csv"' not in email.sent.html
+    assert email.sent.idempotency_key.startswith("lock_reminder:")
+
+
+def test_a_pregame_push_goes_out_before_the_email(sleeper: SleeperClient) -> None:
+    push = FakePush()
+    extras = LeagueExtras(push_lines=("Start Bench Guy; bench Puka Nacua",), urgent=True)
+    result, store, email, _ = run(sleeper, news_items=[], options=pregame(extras, push))
+    [message] = push.sent
+    assert message.priority == "urgent" and message.title == "Lineup check before kickoff"
+    assert message.body == "Test League: Start Bench Guy; bench Puka Nacua"
+    assert message.key == "pregame-2026-09-27T17-00Z-20260922"
+    assert result.pushed is not None and email.sent is not None
+    [outcome] = result.outcomes
+    run_row = store.get_run(outcome.run_id)
+    assert run_row is not None and "push_failed" not in run_row.degraded_flags
+
+
+def test_nothing_urgent_is_a_default_priority_push(sleeper: SleeperClient) -> None:
+    push = FakePush()
+    run(sleeper, news_items=[], options=pregame(LeagueExtras(push_lines=("lineup set",)), push))
+    assert push.sent[0].priority == "default"
+
+
+def test_no_push_lines_means_no_push(sleeper: SleeperClient) -> None:
+    push = FakePush()
+    result, _, _, _ = run(sleeper, news_items=[], options=pregame(LeagueExtras(), push))
+    assert push.sent == [] and result.pushed is None
+
+
+def test_a_failed_push_still_sends_the_email_and_degrades_the_run(sleeper: SleeperClient) -> None:
+    extras = LeagueExtras(push_lines=("x",), urgent=True)
+    result, store, email, _ = run(
+        sleeper, news_items=[], options=pregame(extras, FakePush(fail=True))
+    )
+    assert email.sent is not None and result.pushed is None
+    [outcome] = result.outcomes
+    assert outcome.status == "degraded"  # never failed: the email went out
+    run_row = store.get_run(outcome.run_id)
+    assert run_row is not None and "push_failed" in run_row.degraded_flags

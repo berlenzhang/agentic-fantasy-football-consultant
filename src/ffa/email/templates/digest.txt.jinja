@@ -7,6 +7,9 @@
 ====================================================================
 {{ league.league_name }} · {{ league.team_name }}
 {{ status_line(league.health) }}
+{% for note in league.notes %}
+Note: {{ note }}
+{% endfor %}
 {% if league.action_needed %}
 ACTION NEEDED
 {% for item in league.action_needed %}

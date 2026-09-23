@@ -13,6 +13,7 @@ import pytest
 
 from ffa.cache import DiskCache
 from ffa.config import get_settings
+from ffa.data.schedule import Game
 from ffa.http import HttpClient
 from ffa.sleeper import SleeperClient
 from ffa.sleeper.models import League, Matchup, Player
@@ -20,6 +21,8 @@ from ffa.sleeper.models import League, Matchup, Player
 FIXTURES = Path(__file__).parent / "fixtures" / "sleeper"
 NEWS_FIXTURES = Path(__file__).parent / "fixtures" / "news"
 LINEUP_FIXTURES = Path(__file__).parent / "fixtures" / "lineup"
+SCHEDULE_FIXTURES = Path(__file__).parent / "fixtures" / "schedule"
+WEATHER_FIXTURES = Path(__file__).parent / "fixtures" / "weather"
 LEAGUE_ID = "289646328504385536"
 MANAGER1_ID = "000000000000000001"
 
@@ -38,6 +41,10 @@ SETTINGS_ENV = [
     "LINEUP_CLOSE_CALL_GAP",
     "RESEND_API_KEY",
     "HEALTHCHECK_URL",
+    "NTFY_SERVER",
+    "NTFY_TOPIC",
+    "NTFY_TOKEN",
+    "LIVE_LEVERAGE",
     "EMAIL_TO",
     "EMAIL_FROM",
     "TIMEZONE",
@@ -265,3 +272,13 @@ def lineup_scenario() -> LineupScenario:
             pid: by_position[players[pid].position or ""] for pid in raw["projected_points"]
         },
     )
+
+
+def load_games(season: int = 2026) -> list[Game]:
+    """The recorded nflverse schedule excerpt: 2026 weeks 3-4 (and one 2025 game)."""
+    import csv
+
+    from ffa.data.schedule import parse_games
+
+    with (SCHEDULE_FIXTURES / "games.csv").open(encoding="utf-8") as fh:
+        return parse_games(csv.DictReader(fh), season=season)
