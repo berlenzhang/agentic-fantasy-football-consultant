@@ -2,6 +2,7 @@
 
 import ast
 import re
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -13,13 +14,16 @@ from ffa.data.news import NewsItem
 from ffa.data.projections import ProjectedStatLine, StatLine
 from ffa.data.schedule import EASTERN
 from ffa.data.weather import GameWeather
-from ffa.jobs.daily import LeagueContext
+from ffa.jobs.daily import LeagueContext, LeagueExtras
 from ffa.jobs.steps import (
+    ByeInputs,
     LineupInputs,
+    WaiverInputs,
+    bye_step,
     lineup_step,
     lock_list,
     recap,
-    waiver_watch,
+    waiver_step,
     weather_items,
 )
 from ffa.sim.scout import ScoutConfig
@@ -70,23 +74,6 @@ def test_the_lock_list_names_players_in_games_before_sunday(
     assert "Starting: Mine WR One" in item.detail
     friday = datetime(2026, 9, 25, 7, tzinfo=EASTERN)
     assert lock_list(ctx, GAMES, 3, friday).watch == ()  # already kicked off
-
-
-def test_waiver_watch_lists_trending_free_agents_only(lineup_scenario: LineupScenario) -> None:
-    players = {
-        **lineup_scenario.players,
-        "fa1": Player(player_id="fa1", full_name="Free One", position="WR", team="TEN"),
-        "cut": Player(player_id="cut", full_name="No Team", position="WR", team=None),
-    }
-    ctx = LeagueContext(**{**vars(context(lineup_scenario)), "players": players})
-    trending = [
-        TrendingPlayer(player_id="m_wr1", count=90_000),  # mine: not a free agent
-        TrendingPlayer(player_id="cut", count=50_000),  # no NFL team
-        TrendingPlayer(player_id="fa1", count=12_345),
-    ]
-    [item] = waiver_watch(ctx, trending).fyi
-    assert item.headline == "Trending add: Free One" and "12,345" in item.detail
-    assert item.sources == ("https://api.sleeper.app/v1/players/nfl/trending/add",)
 
 
 def test_the_recap_scores_the_week_and_counts_who_is_left(lineup_scenario: LineupScenario) -> None:
@@ -258,3 +245,265 @@ def test_a_late_scratch_becomes_an_urgent_start_bench_item(
     assert extras.urgent and "bench Mine WR Two" in extras.push_lines[0]
     assert "→" in extras.push_lines[0]  # current vs recommended win probability
     assert store.rejections_for_run(run_id) == []
+
+
+# -- the waiver step (Tuesday) -------------------------------------------------------------------
+
+
+class RankAsGiven:
+    """A fake model that ranks the options in the order the prompt lists them: claims at
+    ``claim_tier``, streams at ``stream_tier``."""
+
+    def __init__(self, claim_tier: str = "low", stream_tier: str = "minimum") -> None:
+        self.claim_tier, self.stream_tier = claim_tier, stream_tier
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        found = re.findall(r"Option (\d+) \[(claim|stream)\]", kwargs["messages"][0]["content"])
+        answer = {
+            "option_ids": [int(i) for i, _ in found],
+            "tiers": [self.claim_tier if k == "claim" else self.stream_tier for _, k in found],
+            "rationales": ["Grounded in the option's reasons." for _ in found],
+            "evidence_ids": [-1 for _ in found],
+        }
+        block = SimpleNamespace(type="tool_use", id="t", name="respond", input=answer)
+        return SimpleNamespace(content=[block], usage=usage(), stop_reason="tool_use")
+
+
+class Broken:
+    def create(self, **kwargs: Any) -> Any:
+        block = SimpleNamespace(type="tool_use", id="t", name="respond", input={"nope": 1})
+        return SimpleNamespace(content=[block], usage=usage(), stop_reason="tool_use")
+
+
+FREE_AGENTS = {
+    "fa_wr": Player(player_id="fa_wr", full_name="Free Receiver", position="WR", team="TEN"),
+    "fa_def": Player(player_id="fa_def", full_name="Steel Defense", position="DEF", team="PIT"),
+}
+
+
+def waiver_context(s: LineupScenario, run_id: str) -> LeagueContext:
+    ctx = context(s)
+    faab = s.league.model_copy(
+        update={
+            "settings": s.league.settings.model_copy(
+                update={"waiver_type": 2, "waiver_budget": 100}
+            )
+        }
+    )
+    return LeagueContext(
+        **{**vars(ctx), "league": faab, "players": {**s.players, **FREE_AGENTS}, "run_id": run_id}
+    )
+
+
+def waiver_inputs(s: LineupScenario, store: StateStore, messages: Any) -> WaiverInputs:
+    weekly = [
+        *projections(s),
+        ProjectedStatLine(
+            player_id="fa_wr",
+            season=2026,
+            week=3,
+            source="w.csv",
+            stats=StatLine(rec_yd=130),
+            match_confidence=1.0,
+            match_method="exact",
+        ),
+        ProjectedStatLine(
+            player_id="fa_def",
+            season=2026,
+            week=3,
+            source="w.csv",
+            stats=StatLine(),
+            projected_points=10.0,
+            match_confidence=1.0,
+            match_method="exact",
+        ),
+        ProjectedStatLine(
+            player_id="SF",
+            season=2026,
+            week=3,
+            source="w.csv",
+            stats=StatLine(),
+            projected_points=6.0,
+            match_confidence=1.0,
+            match_method="exact",
+        ),
+    ]
+    # the fixture schedule has weeks 3 and 4 left: a rest-of-season total is two games' worth
+    ros = [
+        p.model_copy(update={"stats": StatLine(rec_yd=p.stats.rec_yd * 2)})
+        for p in weekly
+        if p.stats.rec_yd
+    ]
+    return WaiverInputs(
+        week=3,
+        games=GAMES,
+        weekly=weekly,
+        weekly_files=("w.csv",),
+        ros=ros,
+        ros_files=("ros.csv",),
+        trending=[TrendingPlayer(player_id="fa_wr", count=4_321)],
+        usage=None,
+        matchups=lambda _lid: list(s.matchups),
+        buckets=lambda _lid: [],
+        run_time=lambda _lid: "Wed 03:00",
+        agent_client=AgentClient(client=SimpleNamespace(messages=messages), daily_cap_usd=5.0),
+        model="claude-sonnet-5",
+        store=store,
+        now=WEDNESDAY,
+        n=2_000,
+    )
+
+
+def test_tuesday_ranks_claims_with_faab_bids_and_adds_streams(
+    lineup_scenario: LineupScenario, tmp_path: Any
+) -> None:
+    store, run_id = store_with_run(tmp_path, lineup_scenario.league.league_id)
+    messages = RankAsGiven()
+    extras = waiver_step(
+        waiver_context(lineup_scenario, run_id), waiver_inputs(lineup_scenario, store, messages)
+    )
+    assert extras.notes[0] == "FAAB: $100 of $100 left. Waivers run: Wed 03:00."
+    [claim] = extras.action_needed
+    # the fixture roster has an open spot (13 players, 14 roster slots), so nobody is dropped
+    assert claim.headline == "#1 Claim Free Receiver (WR, TEN) — low: $1-$5"
+    assert "projected lineup points rest of season" in claim.detail
+    assert "rest-of-season projections: ros.csv" in claim.sources
+    assert "https://api.sleeper.app/v1/players/nfl/trending/add" in claim.sources
+    [stream] = extras.watch
+    assert stream.headline == "Stream DEF: Steel Defense (DEF, PIT) — minimum: $0-$1"
+    assert "Usage changes weren't checked" in " ".join(extras.notes)
+    [saved] = store.recommendations_for_run(run_id)
+    assert saved.agent == "waiver" and {o["kind"] for o in saved.payload} == {"claim", "stream"}
+
+
+def test_a_pass_is_not_shown_as_a_claim(lineup_scenario: LineupScenario, tmp_path: Any) -> None:
+    store, run_id = store_with_run(tmp_path, lineup_scenario.league.league_id)
+    extras = waiver_step(
+        waiver_context(lineup_scenario, run_id),
+        waiver_inputs(lineup_scenario, store, RankAsGiven("pass", "pass")),
+    )
+    assert extras.action_needed == () and extras.watch == ()
+    assert any("passed on" in n for n in extras.notes)
+
+
+def test_a_failed_agent_falls_back_to_codes_ranking(
+    lineup_scenario: LineupScenario, tmp_path: Any
+) -> None:
+    store, run_id = store_with_run(tmp_path, lineup_scenario.league.league_id)
+    extras = waiver_step(
+        waiver_context(lineup_scenario, run_id), waiver_inputs(lineup_scenario, store, Broken())
+    )
+    [claim] = extras.action_needed
+    assert "the waiver agent didn't run" in claim.detail
+    assert any("couldn't run today" in n for n in extras.notes)
+
+
+def test_no_projections_at_all_means_nothing_is_valued(
+    lineup_scenario: LineupScenario, tmp_path: Any
+) -> None:
+    store, run_id = store_with_run(tmp_path, lineup_scenario.league.league_id)
+    inputs = replace(waiver_inputs(lineup_scenario, store, RankAsGiven()), weekly=[], ros=[])
+    extras = waiver_step(waiver_context(lineup_scenario, run_id), inputs)
+    assert extras.degraded_flags == ("projections_missing",)
+    assert extras.notes[0].startswith("FAAB: $100 of $100 left")
+
+
+# -- the bye step (Tuesday) -----------------------------------------------------------------------
+
+
+def bye_season(byes: dict[int, set[str]]) -> list[Any]:
+    week3 = [g for g in GAMES if g.week == 3]
+    return [
+        replace(g, week=w, game_id=f"{g.game_id}-{w}")
+        for w in range(3, 9)
+        for g in week3
+        if not g.teams & byes.get(w, set())
+    ]
+
+
+class PickFirst:
+    """A fake model that takes the first option for every issue the prompt lists."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        prompt = kwargs["messages"][0]["content"]
+        issues = [int(i) for i in re.findall(r"^Issue (\d+):", prompt, re.M)]
+        firsts = []
+        for i in issues:
+            section = prompt.split(f"Issue {i}:")[1].split("\nIssue ")[0]
+            firsts.append(int(re.findall(r"Option (\d+) \[", section)[0]))
+        answer = {
+            "issue_ids": issues,
+            "choices": firsts,
+            "alternatives": [-1 for _ in issues],
+            "messages": [f"Plan for issue {i}." for i in issues],
+        }
+        block = SimpleNamespace(type="tool_use", id="t", name="respond", input=answer)
+        return SimpleNamespace(content=[block], usage=usage(), stop_reason="tool_use")
+
+
+def bye_inputs(s: LineupScenario, store: StateStore, messages: Any, games: list[Any]) -> ByeInputs:
+    ros = [
+        pr.model_copy(update={"stats": StatLine(rec_yd=pr.stats.rec_yd * 6)})
+        for pr in projections(s)
+    ]
+    return ByeInputs(
+        week=3,
+        games=games,
+        ros=ros,
+        ros_files=("ros.csv",),
+        matchups=lambda _lid, _week: list(s.matchups),
+        buckets=lambda _lid: [],
+        agent_client=AgentClient(client=SimpleNamespace(messages=messages), daily_cap_usd=5.0),
+        model="claude-sonnet-5",
+        store=store,
+        n=1_000,
+    )
+
+
+def test_tuesday_sends_a_heads_up_three_weeks_out_and_a_reminder_the_week_before(
+    lineup_scenario: LineupScenario, tmp_path: Any
+) -> None:
+    store, run_id = store_with_run(tmp_path, lineup_scenario.league.league_id)
+    ctx = LeagueContext(**{**vars(context(lineup_scenario)), "run_id": run_id})
+    # week 4: my RB2 (DET) and WR2 (CIN) off together; week 6: my RB1 (SF) and WR1 (LAR)
+    games = bye_season({4: {"DET", "CIN"}, 6: {"SF", "LAR"}})
+    messages = PickFirst()
+    pending: list[tuple[str, str]] = []
+    extras = bye_step(ctx, bye_inputs(lineup_scenario, store, messages, games), pending)
+
+    [reminder] = extras.action_needed
+    assert reminder.headline.startswith("Next week: Week 4 ")
+    assert "2 starters on bye (Mine RB Two, Mine WR Two)" in reminder.headline
+    [heads_up] = extras.watch
+    assert heads_up.headline.startswith("Heads-up: Week 6 ")
+    assert "win probability" in heads_up.detail and "Plan for issue" in heads_up.detail
+    assert "rest-of-season projections: ros.csv" in heads_up.sources
+    assert len(messages.calls) == 1  # one call covers every due week
+    assert sorted(k for _, k in pending) == ["bye:4:reminder", "bye:6:heads_up"]
+    [saved] = store.recommendations_for_run(run_id)
+    assert saved.agent == "roster_planner" and [p["week"] for p in saved.payload] == [4, 6]
+
+    # once the email carrying them is sent, the same alerts aren't sent again
+    for lid, key in pending:
+        store.mark_sent(lid, key, "bye")
+    again = bye_step(ctx, bye_inputs(lineup_scenario, store, PickFirst(), games), [])
+    assert again.action_needed == () and again.watch == ()
+
+
+def test_weeks_that_arent_due_or_arent_problems_say_nothing(
+    lineup_scenario: LineupScenario, tmp_path: Any
+) -> None:
+    store, run_id = store_with_run(tmp_path, lineup_scenario.league.league_id)
+    ctx = LeagueContext(**{**vars(context(lineup_scenario)), "run_id": run_id})
+    messages = PickFirst()
+    # a problem 5 weeks out is too early; nothing else is wrong
+    extras = bye_step(
+        ctx, bye_inputs(lineup_scenario, store, messages, bye_season({8: {"SF", "LAR"}})), []
+    )
+    assert extras == LeagueExtras() and messages.calls == []

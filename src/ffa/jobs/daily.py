@@ -35,6 +35,7 @@ from ffa.agents.base import AgentClient, AgentError
 from ffa.agents.editor import edit_digest
 from ffa.agents.news_agent import ClassifiedNews, classify_news
 from ffa.config import Settings
+from ffa.data.news import NewsItem
 from ffa.data.news_service import NewsReport, NewsService
 from ffa.data.news_view import items_touching
 from ffa.email.content import Digest, DigestItem, LeagueSection
@@ -95,6 +96,7 @@ class LeagueContext:
     players: Mapping[str, Player]
     health: HealthReport
     classified: list[ClassifiedNews]  # the News agent's output this run; [] if it didn't run
+    news_items: Sequence[NewsItem] = ()  # every matched item this run, not only my roster's
 
 
 @dataclass(frozen=True)
@@ -235,6 +237,7 @@ def _build_section(
                 players=players,
                 health=health,
                 classified=classified,
+                news_items=news_report.items,
             )
         )
         degraded_flags.extend(added.degraded_flags)

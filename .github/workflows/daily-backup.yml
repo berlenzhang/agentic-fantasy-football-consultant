@@ -70,6 +70,9 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
           LIVE_LEVERAGE: ${{ secrets.LIVE_LEVERAGE }}
+          TRADE_DEADLINE: ${{ secrets.TRADE_DEADLINE }}
+          WAIVER_RUN_TIME: ${{ secrets.WAIVER_RUN_TIME }}
+          WAIVER_AGENT_MODEL: ${{ secrets.WAIVER_AGENT_MODEL }}
           TIMEZONE: ${{ secrets.TIMEZONE }}
           DATA_DIR: ${{ github.workspace }}/state-data
         run: |

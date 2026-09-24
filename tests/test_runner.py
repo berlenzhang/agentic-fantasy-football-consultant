@@ -192,3 +192,71 @@ def test_a_pregame_slate_without_my_players_does_nothing(
     )
     assert outcome.skipped == "none of your players are in this slate"
     assert store.latest_run(LID, job_type=plan.run_key) is None  # a later poll checks again
+
+
+# -- the morning email lists what the transaction watch pushed -------------------------------------
+
+
+class FakeEmail:
+    name = "fake-email"
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.sent: list[Any] = []
+
+    def send(self, message: Any) -> Any:
+        from ffa.email.provider import EmailError, SendResult
+
+        if self.fail:
+            raise EmailError("down", provider=self.name)
+        self.sent.append(message)
+        return SendResult(self.name, "m1")
+
+    def close(self) -> None:
+        pass
+
+
+def morning(sleeper: SleeperClient, store: StateStore, email: FakeEmail, tmp: Path) -> Any:
+    services = Services(
+        sleeper=sleeper,
+        news=SimpleNamespace(collect=lambda *a, **k: NewsReport()),  # type: ignore[arg-type]
+        store=store,
+        email=email,
+        agent_client=AgentClient(client=SimpleNamespace(), daily_cap_usd=1.0),
+    )
+    plan = Plan(JobType.DAILY, 2026, 3, "Saturday: daily")
+    return execute(plan, settings(tmp), [LID], services, GAMES, SUNDAY_5PM)
+
+
+def test_pushed_alerts_appear_in_the_next_morning_email_once(
+    sleeper: SleeperClient, tmp_path: Path
+) -> None:
+    store = store_with_spread(tmp_path)
+    store.queue_watch_alert(
+        LID,
+        dedupe_key="trade:t9",
+        kind="rival_trade",
+        headline="Trade: Rival Two and Rival Three",
+        detail="Rival Two gets Star.",
+        sources=["https://api.sleeper.app/v1/league/L9/transactions/3"],
+    )
+    email = FakeEmail()
+    morning(sleeper, store, email, tmp_path)
+    assert "Trade: Rival Two and Rival Three" in email.sent[0].text
+    assert store.unemailed_watch_alerts(LID) == []
+    morning(sleeper, store, email, tmp_path)
+    assert "Trade: Rival Two" not in email.sent[1].text  # already emailed yesterday
+
+
+def test_an_email_that_fails_keeps_the_alerts_for_tomorrow(
+    sleeper: SleeperClient, tmp_path: Path
+) -> None:
+    from ffa.email.provider import EmailError
+
+    store = store_with_spread(tmp_path)
+    store.queue_watch_alert(
+        LID, dedupe_key="k", kind="standings", headline="Standings", detail="d", sources=["u"]
+    )
+    with pytest.raises(EmailError):
+        morning(sleeper, store, FakeEmail(fail=True), tmp_path)
+    assert len(store.unemailed_watch_alerts(LID)) == 1

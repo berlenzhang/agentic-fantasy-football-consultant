@@ -10,13 +10,17 @@ projection file you imported, the simulation).
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 
-from ffa.agents.base import AgentClient
+from ffa.agents.base import AgentClient, AgentError
+from ffa.agents.bye_agent import AGENT_NAME as PLANNER_AGENT
+from ffa.agents.bye_agent import ByeIssue, Stage, fallback_plans, plan_fixes, summarize
 from ffa.agents.evidence import Evidence, players_concerned
 from ffa.agents.lineup_agent import AGENT_NAME as LINEUP_AGENT
 from ffa.agents.lineup_agent import recommend_lineup
+from ffa.agents.waiver_agent import AGENT_NAME as WAIVER_AGENT
+from ffa.agents.waiver_agent import WaiverAdvice, advise_waivers, fallback_advice
 from ffa.data.projections import ProjectedStatLine
 from ffa.data.schedule import CITATION_URL as SCHEDULE_URL
 from ffa.data.schedule import (
@@ -31,6 +35,17 @@ from ffa.data.weather import ATTRIBUTION, GameWeather
 from ffa.email.content import DigestItem
 from ffa.http import HttpError
 from ffa.jobs.daily import LeagueContext, LeagueExtras
+from ffa.sim.byes import (
+    LAST_WEEK,
+    ByeGrid,
+    WeekRow,
+    build_grid,
+    cell,
+    fix_options,
+    needed_positions,
+    team_weeks,
+    week_win_probabilities,
+)
 from ffa.sim.scout import (
     Bucket,
     ScoutConfig,
@@ -41,17 +56,39 @@ from ffa.sim.scout import (
     scout_matchup,
     unavailable_players,
 )
+from ffa.sim.waivers import (
+    STREAM_POSITIONS,
+    ClaimOption,
+    UsageChange,
+    WeekModel,
+    bid_tiers,
+    build_options,
+    fantasy_points,
+    free_agents,
+    injury_openings,
+    merge_reasons,
+    ros_leaders,
+    season_model,
+    trending_adds,
+    usage_risers,
+    waiver_state,
+    week_model,
+)
 from ffa.sleeper.models import LeagueUser, Matchup, Player, TrendingPlayer
 from ffa.sleeper.roster_view import EMPTY_SLOTS
 from ffa.store.state import StateStore
-from ffa.validate.output import ApprovedLineup, FallbackInvalid, RosterFacts, approve_lineup
+from ffa.validate.output import (
+    ApprovedLineup,
+    FallbackInvalid,
+    RosterFacts,
+    approve_lineup,
+    validate_claim,
+)
 
 log = logging.getLogger(__name__)
 
 SLEEPER_API = "https://api.sleeper.app/v1"
-TRENDING_URL = f"{SLEEPER_API}/players/nfl/trending/add"
 SIMULATION_SOURCE = "simulation: ffa Matchup Scout (sim/scout.py)"
-WAIVER_WATCH_LIMIT = 5
 
 _POSTURE = {
     "floor": "floor-heavy (you're favored: protect the win)",
@@ -111,33 +148,453 @@ def _team(players: Mapping[str, Player], pid: str) -> str | None:
 
 # -- Tuesday: waiver prep -----------------------------------------------------------------------
 
+MAX_CLAIMS_SHOWN = 5
 
-def waiver_watch(
-    ctx: LeagueContext, trending: Sequence[TrendingPlayer], *, limit: int = WAIVER_WATCH_LIMIT
-) -> LeagueExtras:
-    """Sleeper's most-added players of the last day who are free agents in this league. A list
-    to look at, not a recommendation: nothing here judges whether any of them fits your team."""
-    rostered = {p for r in ctx.rosters for p in r.players}
-    items = []
-    for entry in trending:
-        player = ctx.players.get(entry.player_id)
-        if entry.player_id in rostered or player is None or player.team is None:
-            continue
-        items.append(
-            DigestItem(
-                headline=f"Trending add: {player.display_name}",
-                detail=(
-                    f"Added in {entry.count:,} Sleeper leagues in the last 24 hours, and a free "
-                    "agent in this league. Trending data from Sleeper."
-                ),
-                sources=(TRENDING_URL,),
-                player=player.display_name,
-                team=player.team,
-            )
+
+@dataclass(frozen=True)
+class WaiverInputs:
+    """What the waiver step needs beyond one league's context, gathered once per run."""
+
+    week: int  # the week waivers are for (the next games)
+    games: Sequence[Game]
+    weekly: Sequence[ProjectedStatLine]
+    weekly_files: tuple[str, ...]
+    ros: Sequence[ProjectedStatLine]
+    ros_files: tuple[str, ...]
+    trending: Sequence[TrendingPlayer]
+    usage: Mapping[str, UsageChange] | None  # None: nflverse usage couldn't be loaded
+    matchups: Callable[[str], list[Matchup]]
+    buckets: Callable[[str], Sequence[Bucket]]
+    run_time: Callable[[str], str | None]  # league id -> WAIVER_RUN_TIME
+    agent_client: AgentClient
+    model: str
+    store: StateStore
+    now: datetime
+    n: int = 10_000
+
+
+def waiver_step(ctx: LeagueContext, inputs: WaiverInputs) -> LeagueExtras:
+    """Waiver claims (with FAAB bids) and QB/DEF/K streams for this league, valued by the
+    simulation and ranked by the Waiver agent (or by code if it can't run)."""
+    league, roster, players = ctx.league, ctx.roster, ctx.players
+    state = waiver_state(league, roster, inputs.run_time(ctx.league_id))
+    tiers = bid_tiers(state)
+    notes = [state.describe()]
+    if not inputs.ros and not inputs.weekly:
+        notes.append(
+            "No projections imported (weekly or rest-of-season), so waiver options weren't valued."
         )
-        if len(items) == limit:
-            break
-    return LeagueExtras(fyi=tuple(items))
+        return LeagueExtras(notes=tuple(notes), degraded_flags=("projections_missing",))
+
+    scoring = league.scoring_settings
+    ros_points = fantasy_points(inputs.ros, scoring, players)
+    weekly_points = fantasy_points(inputs.weekly, scoring, players)
+    free = free_agents(players, ctx.rosters)
+    ros_label = "rest-of-season projections: " + ", ".join(inputs.ros_files or ("none",))
+    week_label = "projections: " + ", ".join(inputs.weekly_files or ("none",))
+    reasons = [
+        ros_leaders(free, ros_points, players, source=ros_label),
+        trending_adds(free, inputs.trending),
+        injury_openings(free, players),
+    ]
+    if inputs.usage is not None:
+        reasons.append(usage_risers(free, inputs.usage))
+    else:
+        notes.append("Usage changes weren't checked (nflverse stats unavailable).")
+    pool = merge_reasons(*reasons)
+
+    parked = {*roster.reserve, *roster.taxi}
+    active = [p for p in roster.players if p not in parked]
+    slots = league.starter_slots
+    season = (
+        season_model(ros_points, players, inputs.games, from_week=inputs.week, slots=slots)
+        if ros_points
+        else None
+    )
+    if season is None:
+        notes.append("No rest-of-season projections: options are valued on this week only.")
+    streamers = [
+        p for p in free if players[p].position in STREAM_POSITIONS and weekly_points.get(p, 0) > 0
+    ]
+    week = None
+    if weekly_points:
+        week, note = _week_model(ctx, inputs, weekly_points, [*active, *pool, *streamers])
+        if note:
+            notes.append(note)
+    else:
+        notes.append(f"No week {inputs.week} projections: win probability and streams skipped.")
+
+    open_spots = sum(1 for s in league.roster_positions if s not in ("IR", "TAXI")) - len(active)
+    try:
+        options = build_options(
+            pool,
+            active,
+            players=players,
+            season=season,
+            week=week,
+            open_spots=open_spots,
+            droppable=active,
+            streamers=streamers,
+            week_source=week_label,
+        )
+    except ValueError as exc:  # a roster slot the optimizer doesn't know (IDP, say)
+        notes.append(f"Waiver options couldn't be valued: {exc}")
+        return LeagueExtras(notes=tuple(notes), degraded_flags=("waivers_unavailable",))
+
+    facts = RosterFacts.from_sleeper(league, roster, ctx.rosters, players)
+    valid = []
+    for option in options:
+        violations = validate_claim(option.add, option.drop, facts)
+        if violations:
+            inputs.store.log_rejection(
+                league_id=ctx.league_id,
+                run_id=ctx.run_id,
+                agent=WAIVER_AGENT,
+                attempt=1,
+                payload=_option_payload(option),
+                violations=[asdict(v) for v in violations],
+            )
+        else:
+            valid.append(option)
+    options = [replace(o, option_id=i) for i, o in enumerate(valid)]
+    if not options:
+        notes.append("No free agent would add projected points to your lineup right now.")
+        return LeagueExtras(notes=tuple(notes))
+
+    candidates = {o.add for o in options} | {o.drop for o in options if o.drop}
+    evidence = [
+        Evidence(
+            kind="news",
+            text=item.headline,
+            source=item.source,
+            url=item.url,
+            player_id=item.player_id,
+            published_at=item.published_at,
+        )
+        for item in ctx.news_items
+        if item.player_id in candidates
+    ]
+    try:
+        advice = advise_waivers(
+            inputs.agent_client, inputs.model, options, state, tiers, players, evidence
+        )
+    except AgentError as exc:
+        log.warning("%s: waiver agent failed: %s", ctx.league_id, exc)
+        advice = fallback_advice(options, tiers, f"The waiver agent failed: {exc}")
+        notes.append("The waiver agent couldn't run today: claims are ranked by projection only.")
+
+    inputs.store.save_recommendation(
+        league_id=ctx.league_id,
+        run_id=ctx.run_id,
+        agent=WAIVER_AGENT,
+        payload=[
+            {**_option_payload(r.option), "rank": r.rank, "tier": r.tier.label, "why": r.rationale}
+            for r in advice.ranked
+        ],
+        sources=sorted({s for r in advice.ranked for s in r.sources}),
+    )
+    return _waiver_items(advice, players, notes)
+
+
+def _week_model(
+    ctx: LeagueContext,
+    inputs: WaiverInputs,
+    points: Mapping[str, float],
+    pool: Sequence[str],
+) -> tuple[WeekModel | None, str | None]:
+    """This week's model against the Scout's predicted opponent, or why there isn't one."""
+    players = ctx.players
+    byes = bye_teams(inputs.games, inputs.week)
+    rostered = [p for r in ctx.rosters for p in r.players]
+    unavailable = unavailable_players(players, ctx.rosters) | {
+        p for p in {*rostered, *pool} if _team(players, p) in byes
+    }
+    residuals = residuals_by_player(points, players, inputs.buckets(ctx.league_id))
+    try:
+        report = scout_matchup(
+            league=ctx.league,
+            week=inputs.week,
+            matchups=inputs.matchups(ctx.league_id),
+            my_roster_id=ctx.roster.roster_id,
+            players=players,
+            points=points,
+            residuals=residuals,
+            unavailable=unavailable,
+            config=ScoutConfig(n_candidates=1),
+            n=1_000,
+        )
+    except (ScoutError, HttpError) as exc:
+        return None, f"This week's win probability wasn't computed: {exc}"
+    opponent = [a.player_id for a in report.opponent_lineup if a.player_id is not None]
+    model = week_model(
+        pool,
+        players=players,
+        points=points,
+        residuals=residuals,
+        unavailable=unavailable,
+        opponent=opponent,
+        slots=ctx.league.starter_slots,
+        n=inputs.n,
+    )
+    return model, None
+
+
+def _option_payload(option: ClaimOption) -> dict[str, object]:
+    return {
+        "kind": option.kind,
+        "add": option.add,
+        "drop": option.drop,
+        "season_gain": option.season_gain,
+        "week_gain": option.week_gain,
+        "win_before": option.win_before,
+        "win_after": option.win_after,
+        "reasons": [r.detail for r in option.reasons],
+    }
+
+
+def _waiver_items(
+    advice: WaiverAdvice, players: Mapping[str, Player], notes: list[str]
+) -> LeagueExtras:
+    claims: list[DigestItem] = []
+    streams: list[DigestItem] = []
+    passed = 0
+    for ranked in advice.ranked:
+        option = ranked.option
+        if ranked.tier.name == "pass":
+            passed += 1
+            continue
+        add = players.get(option.add)
+        position, team = (add.position or "?", add.team or "?") if add else ("?", "?")
+        who = f"{_name(players, option.add)} ({position}, {team})"
+        drop = f", drop {_name(players, option.drop)}" if option.drop else ""
+        numbers = []
+        if option.season_gain is not None:
+            numbers.append(f"{option.season_gain:+.1f} projected lineup points rest of season")
+        if option.week_gain is not None:
+            numbers.append(f"{option.week_gain:+.1f} this week")
+        if option.win_before is not None and option.win_after is not None:
+            numbers.append(f"win probability {option.win_before:.0%} → {option.win_after:.0%}")
+        detail = ranked.rationale + (f" ({'; '.join(numbers)}.)" if numbers else "")
+        sources = (*ranked.sources, SIMULATION_SOURCE)
+        if option.kind == "stream":
+            streams.append(
+                DigestItem(
+                    headline=f"Stream {position}: {who}{drop} — {ranked.tier.label}",
+                    detail=detail,
+                    sources=sources,
+                )
+            )
+        elif len(claims) < MAX_CLAIMS_SHOWN:
+            claims.append(
+                DigestItem(
+                    headline=f"#{len(claims) + 1} Claim {who}{drop} — {ranked.tier.label}",
+                    detail=detail,
+                    sources=sources,
+                )
+            )
+    if passed:
+        notes.append(f"{passed} other option(s) reviewed and passed on.")
+    if advice.note:
+        notes.append(advice.note)
+    return LeagueExtras(action_needed=tuple(claims), watch=tuple(streams), notes=tuple(notes))
+
+
+# -- Tuesday: byes and injuries, weeks ahead ------------------------------------------------------
+
+BYE_CHANNEL = "bye"
+HEADS_UP_AHEAD = (2, 3)  # three weeks out (or two, when a problem first appears late)
+REMINDER_AHEAD = 1  # the week before
+SLEEPER_PLAYERS = f"{SLEEPER_API}/players/nfl"
+
+
+@dataclass(frozen=True)
+class ByeInputs:
+    """What the bye step needs beyond one league's context, gathered once per run."""
+
+    week: int  # the coming week
+    games: Sequence[Game]
+    ros: Sequence[ProjectedStatLine]
+    ros_files: tuple[str, ...]
+    matchups: Callable[[str, int], list[Matchup]]  # (league id, week) -> that week's matchups
+    buckets: Callable[[str], Sequence[Bucket]]
+    agent_client: AgentClient
+    model: str
+    store: StateStore
+    n: int = 4_000
+
+
+def bye_step(ctx: LeagueContext, inputs: ByeInputs, pending: list[tuple[str, str]]) -> LeagueExtras:
+    """Heads-ups (three weeks out) and reminders (the week before) for weeks the bye grid says
+    will hurt. Silent when nothing is due (rule 3). Keys go in ``pending``: the caller marks
+    them sent once the email carrying them is actually sent."""
+    league, players, roster = ctx.league, ctx.players, ctx.roster
+    week, slots = inputs.week, league.starter_slots
+    rates = None
+    if inputs.ros:
+        ros_points = fantasy_points(inputs.ros, league.scoring_settings, players)
+        rates = dict(
+            season_model(ros_points, players, inputs.games, from_week=week, slots=slots).rate
+        )
+    try:
+        grid = build_grid(
+            roster.players, players, inputs.games, slots, current_week=week, rates=rates
+        )
+    except ValueError as exc:  # a slot the optimizer doesn't know (IDP, say)
+        return LeagueExtras(notes=(f"The bye grid couldn't be built: {exc}",))
+
+    due: list[tuple[WeekRow, Stage, str]] = []
+    for row in grid.rows:
+        ahead = row.week - week
+        stage: Stage | None = (
+            "reminder"
+            if ahead == REMINDER_AHEAD
+            else "heads_up"
+            if ahead in HEADS_UP_AHEAD
+            else None
+        )
+        if stage is None or not row.is_problem():
+            continue
+        key = f"bye:{row.week}:{stage}"
+        if not inputs.store.already_sent(ctx.league_id, key, BYE_CHANNEL):
+            due.append((row, stage, key))
+    if not due:
+        return LeagueExtras()
+
+    notes: list[str] = []
+    if rates is None:
+        notes.append("No rest-of-season projections: bye weeks are flagged, not scored.")
+    plays = team_weeks(inputs.games, [row.week for row, _, _ in due])
+    free = sorted(free_agents(players, ctx.rosters))
+    deadline_week = league.settings.trade_deadline
+    if deadline_week is not None and deadline_week > LAST_WEEK:
+        deadline_week = None  # a deadline week past the season (Sleeper's 99) means none
+    issues = []
+    for i, (row, stage, _key) in enumerate(due):
+        if rates is not None:
+            row = _with_win_probabilities(ctx, inputs, row, grid, rates, plays)
+        needed = tuple(needed_positions(row, grid.positions))
+        options = fix_options(
+            row,
+            current_week=week,
+            trade_deadline_week=deadline_week,
+            needed=needed,
+            free_agents=free,
+            players=players,
+            rates=rates or {},
+            plays=plays,
+        )
+        issues.append(ByeIssue(i, row, stage, needed, tuple(options)))
+
+    try:
+        plans = plan_fixes(inputs.agent_client, inputs.model, issues, players)
+    except AgentError as exc:
+        log.warning("%s: roster planner failed: %s", ctx.league_id, exc)
+        plans = fallback_plans(issues, players)
+        notes.append("The roster planner couldn't run today: fixes are picked by a fixed order.")
+
+    inputs.store.save_recommendation(
+        league_id=ctx.league_id,
+        run_id=ctx.run_id,
+        agent=PLANNER_AGENT,
+        payload=[
+            {
+                "week": p.issue.row.week,
+                "stage": p.issue.stage,
+                "choice": p.choice.kind,
+                "alternative": p.alternative.kind if p.alternative else None,
+                "message": p.message,
+                "points_lost": p.issue.row.points_lost,
+            }
+            for p in plans
+        ],
+        sources=[SCHEDULE_URL, SLEEPER_PLAYERS],
+    )
+    pending.extend((ctx.league_id, key) for _row, _stage, key in due)
+
+    sources = (
+        SCHEDULE_URL,
+        SLEEPER_PLAYERS,
+        *(f"rest-of-season projections: {f}" for f in inputs.ros_files),
+    )
+    heads_up: list[DigestItem] = []
+    reminders: list[DigestItem] = []
+    for plan in plans:
+        row = plan.issue.row
+        facts = []
+        if row.actual_points is not None and row.full_points is not None:
+            facts.append(
+                f"Projected {row.actual_points:.1f} lineup points vs {row.full_points:.1f} at full "
+                "strength"
+            )
+        if row.win_actual is not None and row.win_full is not None:
+            facts.append(f"win probability {row.win_full:.0%} → {row.win_actual:.0%}")
+        if row.injured_byes:
+            facts.append(f"bye lands on already-injured {_names(players, row.injured_byes)}")
+        also = f" Or: {plan.alternative.detail}." if plan.alternative else ""
+        detail = plan.message + also + (f" ({'; '.join(facts)}.)" if facts else "")
+        summary = summarize(row, plan.issue.needed, players)
+        item = DigestItem(
+            headline=("Next week: " if plan.issue.stage == "reminder" else "Heads-up: ") + summary,
+            detail=detail,
+            sources=(*sources, SIMULATION_SOURCE) if rates is not None else sources,
+        )
+        (reminders if plan.issue.stage == "reminder" else heads_up).append(item)
+    return LeagueExtras(action_needed=tuple(reminders), watch=tuple(heads_up), notes=tuple(notes))
+
+
+def _names(players: Mapping[str, Player], ids: Sequence[str]) -> str:
+    return ", ".join(_name(players, p) for p in ids)
+
+
+def _with_win_probabilities(
+    ctx: LeagueContext,
+    inputs: ByeInputs,
+    row: WeekRow,
+    grid: ByeGrid,
+    rates: Mapping[str, float],
+    plays: Mapping[str, frozenset[int]],
+) -> WeekRow:
+    """The week's win probability at full strength and as it will be, against that week's
+    Sleeper opponent (their best available lineup), or the row unchanged if there's none."""
+    try:
+        matchups = inputs.matchups(ctx.league_id, row.week)
+    except HttpError:
+        return row
+    mine = next((m for m in matchups if m.roster_id == ctx.roster.roster_id), None)
+    theirs = next(
+        (
+            m
+            for m in matchups
+            if mine
+            and m.matchup_id is not None
+            and m.matchup_id == mine.matchup_id
+            and m.roster_id != mine.roster_id
+        ),
+        None,
+    )
+    opponent = next((r for r in ctx.rosters if theirs and r.roster_id == theirs.roster_id), None)
+    if opponent is None:
+        return row
+    players = ctx.players
+    positions = {
+        **{p: (players[p].position or "?") for p in opponent.players if p in players},
+        **grid.positions,
+    }
+    residuals = residuals_by_player(rates, players, inputs.buckets(ctx.league_id))
+    win_full, win_actual = week_win_probabilities(
+        row,
+        roster=ctx.roster.players,
+        opponent=opponent.players,
+        opponent_cells={
+            p: cell(players.get(p), row.week, grid.current_week, plays) for p in opponent.players
+        },
+        positions=positions,
+        rates=rates,
+        residuals=residuals,
+        slots=ctx.league.starter_slots,
+        n=inputs.n,
+    )
+    return replace(row, win_full=win_full, win_actual=win_actual)
 
 
 # -- Monday: recap -------------------------------------------------------------------------------

@@ -16,6 +16,7 @@ from ffa.sleeper.models import NflState
 GAMES = load_games()
 REGULAR = NflState(season="2026", season_type="regular", week=3)
 TZ = "America/New_York"
+NOT_DUE = datetime(2100, 1, 1, tzinfo=EASTERN)  # a watch "just ran": keeps it out of the way
 
 
 def et(month: int, day: int, hour: int, minute: int = 0) -> datetime:
@@ -25,7 +26,12 @@ def et(month: int, day: int, hour: int, minute: int = 0) -> datetime:
 def poll(now: datetime, *, handled: set[str] | None = None, live: bool = False) -> list[str]:
     done = handled or set()
     plans = plan_poll(
-        now, state=REGULAR, games=GAMES, handled=lambda key: key in done, live_leverage=live
+        now,
+        state=REGULAR,
+        games=GAMES,
+        handled=lambda key: key in done,
+        live_leverage=live,
+        last_watch=NOT_DUE,
     )
     return [p.job.value for p in plans]
 
@@ -65,7 +71,12 @@ def test_out_of_season_is_always_the_plain_daily(season_type: str) -> None:
     plan = plan_morning(et(9, 22, 7), timezone=TZ, state=state, games=GAMES)
     assert plan.job is JobType.DAILY
     game_day = plan_poll(
-        et(9, 27, 11, 30), state=state, games=GAMES, handled=lambda _: False, live_leverage=True
+        et(9, 27, 11, 30),
+        state=state,
+        games=GAMES,
+        handled=lambda _: False,
+        live_leverage=True,
+        last_watch=NOT_DUE,
     )
     assert game_day == []
 
@@ -74,8 +85,11 @@ def test_each_job_names_the_agents_it_runs() -> None:
     lock = plan_morning(et(9, 24, 7), timezone=TZ, state=REGULAR, games=GAMES)
     assert lock.agents == {"news_agent", "editor", "lineup_agent"}
     waiver = plan_morning(et(9, 22, 7), timezone=TZ, state=REGULAR, games=GAMES)
-    assert waiver.agents == {"news_agent", "editor"}
-    [pregame] = plan_poll(et(9, 27, 11, 30), state=REGULAR, games=GAMES, handled=lambda _: False)
+    assert waiver.agents == {"news_agent", "editor", "waiver_agent", "roster_planner"}
+    assert {"waivers", "byes"} <= waiver.steps
+    [pregame] = plan_poll(
+        et(9, 27, 11, 30), state=REGULAR, games=GAMES, handled=lambda _: False, last_watch=NOT_DUE
+    )
     assert {"inactives", "weather", "lineup_agent", "push", "email"} <= pregame.steps
 
 
@@ -107,22 +121,32 @@ def test_pregame_runs_at_t_minus_90_with_a_backup_30_minutes_later(
 
 
 def test_a_handled_slate_is_not_run_again() -> None:
-    [plan] = plan_poll(et(9, 27, 11, 30), state=REGULAR, games=GAMES, handled=lambda _: False)
+    [plan] = plan_poll(
+        et(9, 27, 11, 30), state=REGULAR, games=GAMES, handled=lambda _: False, last_watch=NOT_DUE
+    )
     assert plan.run_key == "pregame@2026-09-27T17:00Z"
     assert poll(et(9, 27, 11, 30), handled={plan.run_key}) == []
     assert poll(et(9, 27, 12), handled={plan.run_key}) == []  # the backup is skipped too
 
 
 def test_the_primary_and_its_backup_share_a_run_key() -> None:
-    [primary] = plan_poll(et(9, 27, 11, 30), state=REGULAR, games=GAMES, handled=lambda _: False)
-    [backup] = plan_poll(et(9, 27, 12), state=REGULAR, games=GAMES, handled=lambda _: False)
+    [primary] = plan_poll(
+        et(9, 27, 11, 30), state=REGULAR, games=GAMES, handled=lambda _: False, last_watch=NOT_DUE
+    )
+    [backup] = plan_poll(
+        et(9, 27, 12), state=REGULAR, games=GAMES, handled=lambda _: False, last_watch=NOT_DUE
+    )
     assert backup.job is JobType.PREGAME_BACKUP and backup.run_key == primary.run_key
 
 
 def test_the_late_slate_and_a_london_morning_get_their_own_runs() -> None:
-    [late] = plan_poll(et(9, 27, 14, 35), state=REGULAR, games=GAMES, handled=lambda _: False)
+    [late] = plan_poll(
+        et(9, 27, 14, 35), state=REGULAR, games=GAMES, handled=lambda _: False, last_watch=NOT_DUE
+    )
     assert late.slate == et(9, 27, 16, 5)
-    [london] = plan_poll(et(10, 4, 8), state=REGULAR, games=GAMES, handled=lambda _: False)
+    [london] = plan_poll(
+        et(10, 4, 8), state=REGULAR, games=GAMES, handled=lambda _: False, last_watch=NOT_DUE
+    )
     assert london.slate == et(10, 4, 9, 30) and london.week == 4
 
 
@@ -155,3 +179,46 @@ def test_live_leverage_runs_while_a_swap_can_still_matter(now: datetime, on: boo
 
 def test_a_poll_can_run_a_pregame_and_then_live_leverage() -> None:
     assert poll(et(9, 27, 14, 35), live=True) == ["pregame", "live_leverage"]
+
+
+# -- the transaction watch -------------------------------------------------------------------------
+
+
+def test_the_watch_runs_every_three_hours_on_any_day() -> None:
+    wednesday = et(9, 23, 12)
+    never = plan_poll(wednesday, state=REGULAR, games=GAMES, handled=lambda _: False)
+    assert [p.job for p in never] == [JobType.TRANSACTION_WATCH]
+    assert never[0].run_key == "transaction_watch" and never[0].week == 3
+    recent = wednesday - timedelta(hours=1)
+    assert (
+        plan_poll(wednesday, state=REGULAR, games=GAMES, handled=lambda _: False, last_watch=recent)
+        == []
+    )
+    # a poll a few minutes early still counts: polls are 15 minutes apart on game days
+    nearly = wednesday - timedelta(hours=2, minutes=50)
+    assert plan_poll(
+        wednesday, state=REGULAR, games=GAMES, handled=lambda _: False, last_watch=nearly
+    )
+
+
+def test_the_watch_runs_in_the_preseason_but_not_the_offseason() -> None:
+    pre = NflState(season="2026", season_type="pre", week=0)
+    off = NflState(season="2026", season_type="off", week=0)
+    now = et(8, 20, 12)
+    assert [p.job for p in plan_poll(now, state=pre, games=GAMES, handled=lambda _: False)] == [
+        JobType.TRANSACTION_WATCH
+    ]
+    assert plan_poll(now, state=off, games=GAMES, handled=lambda _: False) == []
+
+
+def test_a_game_day_poll_orders_pregame_then_watch_then_leverage() -> None:
+    plans = plan_poll(
+        et(9, 27, 14, 35), state=REGULAR, games=GAMES, handled=lambda _: False, live_leverage=True
+    )
+    assert [p.job.value for p in plans] == ["pregame", "transaction_watch", "live_leverage"]
+
+
+def test_every_morning_job_lists_the_watch_alerts() -> None:
+    for day in (22, 23, 26, 28):
+        plan = plan_morning(et(9, day, 7), timezone=TZ, state=REGULAR, games=GAMES)
+        assert "watch_digest" in plan.steps

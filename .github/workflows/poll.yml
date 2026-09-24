@@ -1,25 +1,33 @@
-name: ffa game-day poll
+name: ffa poll
 
 # `ffa orchestrate --trigger poll` (src/ffa/jobs/orchestrator.py) runs every 15 minutes through
-# Sunday's and Monday night's games and usually has nothing to do. It acts when:
+# Sunday's and Monday night's games and every 3 hours the rest of the week, and usually has
+# nothing to do. It acts when:
 #
 # - a Sunday kickoff slate is ~90 minutes away (T-105 to T-75): the pre-kickoff run re-pulls
 #   Sleeper statuses, weather for outdoor games, and news, re-runs the Lineup agent, and sends an
 #   urgent ntfy push plus the email;
 # - the same slate is ~60 minutes away (T-75 to T-45) and the pre-kickoff run didn't succeed for
 #   every league: the backup, 30 minutes later;
+# - 3 hours have passed since the last transaction watch: new drops, claims, trades, standings
+#   moves, and trade deadline countdowns, pushed and saved for the next morning email;
 # - LIVE_LEVERAGE is true and games are on: a push when a swap raises your odds while trailing.
 #
 # Polling instead of one cron per kickoff: GitHub starts scheduled runs late (often 5-30 minutes)
 # under load, and kickoff times vary (9:30am ET London games, flexed games). A late poll still
-# lands inside a window, and the store records which slates are done, so nothing runs twice.
+# lands inside a window, and the store records what ran, so nothing runs twice.
 #
 # The UTC windows are wide enough for both EDT and EST, so no DST gate is needed:
 #   Sunday 11:00-23:45 UTC covers 9:30am ET London kickoffs' T-90 through the 8:20pm game's start;
-#   Monday 00:00-04:45 UTC covers Sunday night; Monday daytime runs hourly (only live leverage
-#   has anything to do then); Monday 22:00 UTC-Tuesday 04:45 UTC covers Monday night.
-# Cost: about 90 short runs a week in season. On a private repository these count against
-# Actions minutes; delete the Monday daytime line if you don't use LIVE_LEVERAGE.
+#   Monday 00:00-04:45 UTC covers Sunday night; Monday daytime runs hourly; Monday 22:00 UTC to
+#   Tuesday 04:45 UTC covers Monday night; the rest of the week runs every 3 hours, for the
+#   transaction watch.
+# Cost: about 120 short runs a week in season. On a private repository these count against
+# Actions minutes.
+#
+# Every workflow shares one concurrency group, so runs never race to push the state DB. GitHub
+# keeps only one *pending* run per group, though: a run queued behind a slow one replaces an
+# older queued run. The 15-minute cadence and the pre-kickoff backup exist partly for that.
 on:
   schedule:
     - cron: "*/15 11-23 * * 0" # Sunday
@@ -27,6 +35,10 @@ on:
     - cron: "0 12-21 * * 1" # Monday daytime, hourly (live leverage only)
     - cron: "*/15 22-23 * * 1" # Monday night
     - cron: "*/15 0-4 * * 2" # Monday night (Tuesday UTC)
+    - cron: "0 7-23/3 * * 2" # Tuesday, every 3 hours (transaction watch)
+    - cron: "0 */3 * * 3-6" # Wednesday-Saturday, every 3 hours (transaction watch)
+    - cron: "0 1-10/3 * * 0" # early Sunday (Saturday night US), every 3 hours
+    - cron: "0 6,9 * * 1" # early Monday, between Sunday night and Monday daytime
   workflow_dispatch:
     inputs:
       dry_run:
@@ -61,7 +73,7 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen
 
-      - name: Run the game-day poll
+      - name: Run the poll
         env:
           SLEEPER_USERNAME: ${{ secrets.SLEEPER_USERNAME }}
           SLEEPER_LEAGUE_IDS: ${{ secrets.SLEEPER_LEAGUE_IDS }}
@@ -79,6 +91,9 @@ jobs:
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
           LIVE_LEVERAGE: ${{ secrets.LIVE_LEVERAGE }}
+          TRADE_DEADLINE: ${{ secrets.TRADE_DEADLINE }}
+          WAIVER_RUN_TIME: ${{ secrets.WAIVER_RUN_TIME }}
+          WAIVER_AGENT_MODEL: ${{ secrets.WAIVER_AGENT_MODEL }}
           TIMEZONE: ${{ secrets.TIMEZONE }}
           DATA_DIR: ${{ github.workspace }}/state-data
         run: |
@@ -103,4 +118,4 @@ jobs:
           keep_files: false
           user_name: "ffa-bot"
           user_email: "actions@users.noreply.github.com"
-          commit_message: "state: game-day poll ${{ github.run_id }}"
+          commit_message: "state: poll ${{ github.run_id }}"

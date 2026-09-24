@@ -3,8 +3,10 @@
 ``.env`` is gitignored; ``.env.example`` documents every key.
 """
 
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -37,6 +39,19 @@ class Settings(BaseSettings):
     # The Lineup agent, which only picks among optimizer-generated lineups (agents/
     # lineup_agent.py). Must be priced in MODEL_PRICING like the others.
     lineup_agent_model: str = "claude-sonnet-5"
+    # The Waiver agent (agents/waiver_agent.py): ranks code-valued waiver options and picks
+    # a FAAB bid tier for each from code-computed dollar ranges.
+    waiver_agent_model: str = "claude-sonnet-5"
+    # The Roster Planner (agents/bye_agent.py): picks fixes for bye/injury weeks in the grid.
+    roster_planner_model: str = "claude-sonnet-5"
+    # When waivers process, as the Sleeper app shows it — the API's waiver_day_of_week isn't
+    # documented well enough to trust. "Wed 03:00" (in TIMEZONE) for every league, or per
+    # league: "123=Wed 03:00,456=Thu 00:00". Blank: shown as "not set".
+    waiver_run_time: str = ""
+    # When trades lock, as the Sleeper app shows it (the API gives only a week number): a
+    # "YYYY-MM-DD HH:MM" in TIMEZONE for every league, or per league "123=2026-11-18 20:00".
+    # Drives the 7/3/1-day countdowns; blank means a week-only reminder.
+    trade_deadline: str = ""
     # The Matchup Scout's risk posture (sim/scout.py): my win probability strictly above the
     # favorite threshold ranks lineups floor-first, strictly below the underdog threshold
     # ceiling-first, anything between by expected points.
@@ -88,7 +103,15 @@ class Settings(BaseSettings):
     # to delete: it remembers which alerts were sent and what each run did.
     data_dir: Path = Field(default_factory=lambda: Path.home() / ".local" / "share" / "ffa")
 
-    @field_validator("cache_dir", "data_dir", "news_feeds_file", "projections_dir")
+    # Rest-of-season consensus projection CSVs (stat totals from this week through the end of
+    # the season), for waiver values. Same columns as the weekly ones.
+    ros_projections_dir: Path = Field(
+        default_factory=lambda: Path(__file__).resolve().parents[2] / "data" / "projections" / "ros"
+    )
+
+    @field_validator(
+        "cache_dir", "data_dir", "news_feeds_file", "projections_dir", "ros_projections_dir"
+    )
     @classmethod
     def _expand_home(cls, value: Path) -> Path:
         return value.expanduser()
@@ -97,10 +120,39 @@ class Settings(BaseSettings):
     def state_db_path(self) -> Path:
         return self.data_dir / "ffa.sqlite"
 
+    def waiver_run_time_for(self, league_id: str) -> str | None:
+        """This league's WAIVER_RUN_TIME: its own entry, else the unkeyed one, else None."""
+        return _per_league(self.waiver_run_time, league_id)
+
+    def trade_deadline_for(self, league_id: str) -> datetime | None:
+        """This league's TRADE_DEADLINE as a timezone-aware moment, or None when unset.
+        Raises ``ValueError`` for a value that isn't "YYYY-MM-DD HH:MM"."""
+        raw = _per_league(self.trade_deadline, league_id)
+        if raw is None:
+            return None
+        try:
+            moment = datetime.strptime(raw, "%Y-%m-%d %H:%M")
+        except ValueError as exc:
+            raise ValueError(f"TRADE_DEADLINE {raw!r} is not YYYY-MM-DD HH:MM") from exc
+        return moment.replace(tzinfo=ZoneInfo(self.timezone))
+
     @property
     def league_ids(self) -> list[str]:
         """Configured league ids, in the order they were listed."""
         return [part.strip() for part in self.sleeper_league_ids.split(",") if part.strip()]
+
+
+def _per_league(raw: str, league_id: str) -> str | None:
+    """A setting that is one value for every league, or ``id=value`` pairs (comma-separated),
+    or both: the league's own entry wins over the unkeyed one."""
+    default = None
+    for part in raw.split(","):
+        key, sep, value = part.partition("=")
+        if not sep:
+            default = key.strip() or default
+        elif key.strip() == league_id:
+            return value.strip() or None
+    return default
 
 
 @lru_cache(maxsize=1)

@@ -34,6 +34,7 @@ uv run ffa advise                            # generate recommendations
 uv run ffa send-email --dry-run              # render the digest (not yet wired to real recommendations)
 uv run ffa email-test --dry-run              # send a sample digest, to preview the templates
 uv run ffa daily --dry-run                   # ingest, gate, News + Editor agents, email (real, wired)
+uv run ffa bye-grid                          # your roster week by week: byes, injuries, points short
 uv run ffa orchestrate --trigger morning --dry-run  # today's job: daily/waiver prep/lock reminder/recap
 uv run ffa orchestrate --trigger poll --dry-run     # game day: T-90 pre-kickoff (+backup), live leverage
 uv run ffa healthcheck-test --fail           # ping Healthchecks.io directly, to test alerting
@@ -117,10 +118,13 @@ it is built in-house here (rule 2), and none of it is wired into a CLI command y
 ## Automation (GitHub Actions)
 
 `.github/workflows/daily.yml` runs `ffa orchestrate --trigger morning` on a schedule, which
-picks the day's job (daily; Tuesday waiver prep; Wednesday-Friday lock reminder; Monday recap);
+picks the day's job (daily; Tuesday waiver prep with ranked claims, FAAB bids, QB/DEF/K
+streams, and bye-week heads-ups three weeks out and reminders the week before; Wednesday-Friday lock reminder; Monday recap);
 `daily-backup.yml` runs it again two hours later, but only for a league whose primary run today
-didn't record success (see `--skip-if-succeeded-today` below). `gameday.yml` runs
-`ffa orchestrate --trigger poll` every 15 minutes through Sunday and Monday night: the Sunday
+didn't record success (see `--skip-if-succeeded-today` below). `poll.yml` runs
+`ffa orchestrate --trigger poll` every 3 hours (the transaction watch: notable drops, rival trades
+and claims, a rival claiming your waiver target, standings moves, trade deadline countdowns — pushed,
+then listed in the next morning email) and every 15 minutes through Sunday and Monday night: the Sunday
 pre-kickoff run at T-90 for each kickoff slate (ntfy push plus email), its backup 30 minutes
 later if it didn't succeed, and live leverage when `LIVE_LEVERAGE=true`. All are ordinary GitHub
 Actions cron jobs — no server to run yourself. Add `NTFY_TOPIC` (and optionally `NTFY_TOKEN`,
@@ -192,7 +196,9 @@ curl -s https://api.sleeper.app/v1/league/<league_id>/transactions/<week> \
   | jq '[.[] | {type, status, roster_ids}]'
 ```
 
-If a proposal shows up with a status other than `complete` or `failed`, it is
+The transaction watch logs a warning for any transaction whose status is neither
+`complete` nor `failed` ("possibly a pending proposal"), so a live league can surface
+the answer on its own. If a proposal shows up with a status other than `complete` or `failed`, it is
 exposed (and `Transaction.status` already accepts any string). If not, treat
 trade proposals as invisible to this system and keep checking them by hand.
 

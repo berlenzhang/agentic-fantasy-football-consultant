@@ -253,6 +253,25 @@ def _locked_violations(proposal: ProposedLineup, facts: RosterFacts) -> list[Vio
     return out
 
 
+def validate_claim(add: str, drop: str | None, facts: RosterFacts) -> list[Violation]:
+    """A waiver claim (add a free agent, drop one of mine) checked by the same rules as a
+    lineup: the add must still be a free agent, the drop on my roster and not locked."""
+    violations: list[Violation] = []
+    if add == drop:
+        violations.append(Violation("duplicate", f"{add} is both the add and the drop", add))
+    if add not in facts.players:
+        violations.append(Violation("free_agent_unavailable", f"{add} is not a known player", add))
+    violations.extend(_add_violations(ProposedLineup(lineup=(), adds=(add,)), facts))
+    if drop is not None:
+        if drop not in facts.roster.players:
+            violations.append(Violation("not_on_roster", f"{drop} is not on your roster", drop))
+        if drop in facts.locked:
+            violations.append(
+                Violation("locked", f"{drop}'s game has started: he can't be dropped yet", drop)
+            )
+    return violations
+
+
 def _cannot_play(player: Player) -> str | None:
     if player.team is None:
         return "without an NFL team"

@@ -130,6 +130,10 @@ forgets which alerts were sent, so the next run re-sends them.
 - Dedupe alerts with `already_sent` / `mark_sent`, using a key that says when two alerts
   are "the same" (`f"injury:{player_id}:{status}:{week}"`). To claim before sending, call
   `mark_sent` first and `unmark_sent` if the send fails.
+- The transaction watch's tables (migration 0004): `transactions` (every Sleeper transaction seen,
+  keyed by its id), `manager_tendencies` (per-roster metrics, appended only when they change; the
+  Trade Analyst's input), and `watch_alerts` (pushed alerts the next morning email still owes a
+  mention). Standings history reuses `roster_snapshots`, saved when a record changes.
 - `save_recommendation` records an agent's sources and confidence but does not judge them;
   citation checks belong in `validate/` (rule 4).
 - `log_rejection` / `rejections_for_run` (`output_rejections`, migration 0003) record every
@@ -186,6 +190,10 @@ categories — never a fantasy-point total; rule 2 needs the full line, not just
   *fantasy points* depends on the league's own scoring. A proxy for projection error, not a
   measurement of it — it never touches a projection's mean, only how wide a range a simulator
   should sample around one (rule 2).
+- Weekly CSVs may also carry `K` and `DEF` rows with only `proj_pts` (matched by team for DEF,
+  `Matcher.match_defense`); those totals are the source's own, never re-scored.
+  Rest-of-season CSVs live in `ROS_PROJECTIONS_DIR` (`data/projections/ros/`): stat totals from
+  this week on, for waiver values only.
 - `ffa import-projections` and `ffa compute-variance` are the CLI entry points. Neither is
   wired into `jobs/daily.py` yet; `simulate` (what will consume scored projections and spread
   together) is still `[not implemented]`.
@@ -360,11 +368,14 @@ planning over `now`, `/state/nfl` (season, and whether it's the regular season o
 nflverse schedule (`data/schedule.py`: kickoffs in Eastern time, roofs, venues, byes, locks); the week
 comes from the schedule, not `/state/nfl`. A `Plan` names its job, its steps, and so which agents run.
 
-- **morning** (`daily.yml`, 7am local): daily (News + Editor); Tuesday `waiver_prep` (+ Sleeper
-  trending adds that are free agents here); Wednesday-Friday `lock_reminder` (+ Matchup Scout and
+- **morning** (`daily.yml`, 7am local): daily (News + Editor); Tuesday `waiver_prep` (+ ranked
+  waiver claims with FAAB bids and QB/DEF/K streams; see "Waivers"; + bye-week heads-ups and
+  reminders; see "Bye and injury planning"); Wednesday-Friday `lock_reminder` (+ Matchup Scout and
   Lineup agent, + which of your players lock before Sunday); Monday `monday_recap` (+ the week's score
   and who's left). Out of season, always daily.
-- **poll** (`gameday.yml`, every 15 minutes Sunday/Monday night): Sunday `pregame` when a kickoff slate
+- **poll** (`poll.yml`, every 15 minutes Sunday/Monday night, every 3 hours otherwise): the
+  `transaction_watch` when 3 hours have passed since the last one (see "Transaction watch"); Sunday
+  `pregame` when a kickoff slate
   is T-105 to T-75 (kickoffs within 30 minutes are one slate), `pregame_backup` at T-75 to T-45 if the
   slate's run didn't succeed for every league. Both share `Plan.run_key` (`pregame@<UTC kickoff>`) in
   the runs table, which is how a slate counts as handled. Pre-kickoff re-pulls Sleeper statuses, gets
@@ -383,6 +394,72 @@ comes from the schedule, not `/state/nfl`. A `Plan` names its job, its steps, an
   replace the notification instead of adding one. `NTFY_TOPIC` unset means no push, email still sent.
 - Byes and locks come from the schedule; there is no live game status, so "in progress" is wall-clock
   time since kickoff (`GAME_LENGTH`).
+
+## Waivers
+
+Tuesday's `waiver_prep` runs `jobs/steps.py`'s `waiver_step` per league: code generates and values
+every option (`sim/waivers.py`), `validate/output.py`'s `validate_claim` checks each (add still a free
+agent, drop mine and unlocked; rejections logged in the store), and the Waiver agent
+(`agents/waiver_agent.py`) orders them, picks a bid tier per option, and writes the rationale.
+
+- Candidates: top free agents per position by ROS projection, Sleeper trending adds, free-agent
+  teammates of an injured depth-chart starter, and usage risers (targets + carries, last 2 games vs
+  before, from nflverse actuals). Each reason carries its source.
+- Values, always against my roster: `season_gain` (best-lineup points over the remaining regular
+  season with the swap minus without; ROS totals spread over the team's remaining games, 0 on byes)
+  and this week's win probability before/after (EV-best lineup vs the Scout's predicted opponent, on
+  common random numbers). Each add pairs with its cheapest drops (fewest season points lost), or none
+  with an open roster spot. Streams: this week's best free-agent QB/DEF/K vs mine. Options that gain
+  nothing aren't offered (rule 3).
+- FAAB: `waiver_type` 2 is FAAB (remaining = `waiver_budget` - `waiver_budget_used`); otherwise waiver
+  priority (`waiver_position`). Bid tiers are dollar ranges computed in code (fractions of the league
+  budget, capped at what's left); the agent picks a tier, never a number (rule 1). Priority leagues get
+  claim/wait/pass. `WAIVER_RUN_TIME` is set by hand from the Sleeper app, since the API's
+  `waiver_day_of_week` isn't documented; its raw value is shown alongside.
+- Agent failure falls back to code's ranking by season gain at a default tier, and the email says so.
+
+## Bye and injury planning
+
+`sim/byes.py` builds the grid (all code): for each week from now through week 17, each rostered
+player's cell (`ok`, `bye` from the schedule, `out`, `flagged` Q/D, `no_team`), viable starters per
+slot type, unfillable slots, and projected lineup points at full strength vs as the week really is
+(ROS rates, the waiver season model). Injury length isn't in Sleeper's data, so the rule is stated,
+not forecast: IR/PUP/Sus out for the whole grid, Out this week only, Q/D available but marked.
+
+- A week is a **problem** if a slot can't be filled, 2+ full-strength starters share the bye
+  (`overlap`), or it loses at least 3 points beyond the roster's normal week (`week_cost`, against a
+  baseline with only the long-term injured removed — so an IR starter alone never alerts every week).
+  `injured_byes` marks a bye landing on someone already out.
+- Tuesday's `byes` step: a problem week 3 (or 2) weeks out gets a **heads-up** (Watch List), 1 week
+  out a **reminder** (Action Needed); keys `bye:<week>:<stage>` on channel `bye`, marked only after
+  the email is sent. Due weeks get win probability full vs actual against that week's Sleeper opponent.
+- Code lists the fixes (`fix_options`: stash a named free agent now, add one the week before, trade
+  before the league's deadline week, ride it out — each only when possible); the Roster Planner
+  (`agents/bye_agent.py`) picks one and an optional second per week and writes the sentence. Its
+  failure falls back to a fixed order with code's own summary. `ffa bye-grid` prints the grid.
+
+## Transaction watch
+
+`jobs/transaction_watch.py`, all code (no agent). Each watch fetches the current and previous week's
+transactions per league (the whole season on the first watch, which announces nothing: it only seeds
+the ledger, standings, tendencies, and dedupe keys) and alerts on:
+
+- a rival's trade; a rival's waiver claim or pickup of a **notable** player (with the bid); a rival
+  claiming a player in my latest waiver advice (`target_claimed`, urgent); a notable player dropped
+  and still a free agent; my rank or the playoff field moving (`sim/standings.py`: record, then
+  points for — the league's real tiebreaker isn't in the API); `TRADE_DEADLINE` 7/3/1 days out
+  (without it, a week-only reminder the week before and of Sleeper's `trade_deadline`).
+- Notable = he'd add rest-of-season lineup points to my roster (the waiver season model); without ROS
+  projections, Sleeper's `search_rank` in the top 150. My own moves never alert.
+- Alerts are built from every transaction in the polled window and deduped by key (`alerts_sent`,
+  channel `watch`), so a failed push (key released) is retried next poll. One ntfy push per poll
+  (high priority for a claimed target or a 1-day deadline); every alert is also queued in
+  `watch_alerts` and listed in the next morning email (`watch_digest`), marked only once it's sent.
+- Pending trade proposals are **not** watched (no exposed endpoint; see the README). A transaction
+  with a status other than complete/failed is logged as a possible proposal, never alerted.
+- `sim/tendencies.py` recomputes per-manager metrics from the whole ledger each watch: trades and
+  partners, adds/drops, claims won/lost, FAAB spent and max bid, weeks active, moves and trades per
+  week, and an `activity` third (high/medium/low) within the league.
 
 ## Tests
 

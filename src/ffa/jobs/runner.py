@@ -20,10 +20,13 @@ from ffa.agents.evidence import Evidence
 from ffa.config import Settings
 from ffa.data.csv_projections import import_projections_dir
 from ffa.data.matching import Matcher
+from ffa.data.news import SourceError
 from ffa.data.news_service import NewsService
+from ffa.data.nflverse_stats import WeeklyActual
 from ffa.data.projections import ProjectedStatLine
 from ffa.data.schedule import GAME_LENGTH, Game, game_for_team, week_games
 from ffa.data.weather import GameWeather, OpenMeteoClient, weather_evidence
+from ffa.email.content import DigestItem
 from ffa.email.provider import EmailProvider
 from ffa.http import HttpError
 from ffa.jobs.daily import (
@@ -36,13 +39,18 @@ from ffa.jobs.daily import (
 )
 from ffa.jobs.orchestrator import SLATE_GAP, JobType, Plan
 from ffa.jobs.steps import (
+    BYE_CHANNEL,
+    ByeInputs,
     LineupInputs,
+    WaiverInputs,
+    bye_step,
     lineup_step,
     lock_list,
     recap,
-    waiver_watch,
+    waiver_step,
     weather_items,
 )
+from ffa.jobs.transaction_watch import WatchOutcome, run_transaction_watch
 from ffa.push.provider import PushError, PushMessage, PushProvider
 from ffa.sim.leverage import LivePlayer, evaluate_leverage, fraction_left, live_players
 from ffa.sim.scout import (
@@ -51,6 +59,7 @@ from ffa.sim.scout import (
     residuals_by_player,
     unavailable_players,
 )
+from ffa.sim.waivers import usage_changes
 from ffa.sleeper import SleeperClient
 from ffa.sleeper.models import Player, TrendingPlayer
 from ffa.sleeper.roster_view import EMPTY_SLOTS
@@ -70,6 +79,8 @@ class Services:
     agent_client: AgentClient
     push: PushProvider | None = None
     weather: OpenMeteoClient | None = None
+    # (players, season) -> nflverse weekly actuals, for waiver usage changes
+    stats: Callable[[dict[str, Player], int], list[WeeklyActual]] | None = None
 
 
 @dataclass(frozen=True)
@@ -86,6 +97,7 @@ class RunOutcome:
     plan: Plan
     daily: DailyResult | None = None
     leverage: list[LeverageOutcome] = field(default_factory=list)
+    watch: list[WatchOutcome] = field(default_factory=list)
     skipped: str | None = None  # why nothing was done
 
 
@@ -97,6 +109,20 @@ def execute(
     games: Sequence[Game],
     now: datetime,
 ) -> RunOutcome:
+    if plan.job is JobType.TRANSACTION_WATCH:
+        watched = run_transaction_watch(
+            settings,
+            league_ids,
+            sleeper=services.sleeper,
+            store=services.store,
+            push=services.push,
+            games=games,
+            week=plan.week,
+            season=plan.season,
+            now=now,
+            run_key=plan.run_key,
+        )
+        return RunOutcome(plan, watch=watched)
     if plan.job is JobType.LIVE_LEVERAGE:
         return RunOutcome(
             plan, leverage=run_leverage(plan, settings, league_ids, services, games, now)
@@ -121,9 +147,9 @@ def execute(
     steps = plan.steps
     if "lock_list" in steps:
         parts.append(lambda ctx: lock_list(ctx, games, plan.week, now))
-    if "waiver_watch" in steps:
-        trending = _trending(sleeper)
-        parts.append(lambda ctx: waiver_watch(ctx, trending))
+    if "waivers" in steps:
+        waiver_inputs = _waiver_inputs(plan, settings, services, players, games, now)
+        parts.append(lambda ctx: waiver_step(ctx, waiver_inputs))
     if "recap" in steps:
         parts.append(lambda ctx: _recap(ctx, sleeper, games, plan.week, now))
     forecasts: list[GameWeather] = []
@@ -134,6 +160,13 @@ def execute(
     if "lineup_agent" in steps:
         inputs = _lineup_inputs(plan, settings, services, players, games, forecasts, now)
         parts.append(lambda ctx: lineup_step(ctx, inputs))
+    bye_keys: list[tuple[str, str]] = []  # bye alerts in this email, marked sent once it's sent
+    if "byes" in steps:
+        bye_inputs = _bye_inputs(plan, settings, services, players, games)
+        parts.append(lambda ctx: bye_step(ctx, bye_inputs, bye_keys))
+    listed: list[int] = []  # watch alerts shown in this email, marked emailed once it's sent
+    if "watch_digest" in steps:
+        parts.append(lambda ctx: _watch_digest(ctx, services.store, listed))
 
     def extras(ctx: LeagueContext) -> LeagueExtras:
         return _merge([LeagueExtras(notes=weather_notes), *(part(ctx) for part in parts)])
@@ -156,7 +189,22 @@ def execute(
         now=now,
         options=options,
     )
+    if result.sent is not None and listed:
+        services.store.mark_watch_alerts_emailed(listed)
+    if result.sent is not None:
+        for lid, key in bye_keys:
+            services.store.mark_sent(lid, key, BYE_CHANNEL)
     return RunOutcome(plan, daily=result)
+
+
+def _watch_digest(ctx: LeagueContext, store: StateStore, listed: list[int]) -> LeagueExtras:
+    """What the transaction watch already pushed since the last email, as FYI items."""
+    alerts = store.unemailed_watch_alerts(ctx.league_id)
+    listed.extend(a.id for a in alerts)
+    items = tuple(
+        DigestItem(headline=a.headline, detail=a.detail, sources=a.sources) for a in alerts
+    )
+    return LeagueExtras(fyi=items)
 
 
 def _merge(parts: Sequence[LeagueExtras]) -> LeagueExtras:
@@ -223,6 +271,66 @@ def _projections(
         settings.projections_dir, Matcher(players), season=season, week=week
     )
     return report.items, tuple(report.files_ok)
+
+
+def _bye_inputs(
+    plan: Plan,
+    settings: Settings,
+    services: Services,
+    players: dict[str, Player],
+    games: Sequence[Game],
+) -> ByeInputs:
+    ros = import_projections_dir(
+        settings.ros_projections_dir, Matcher(players), season=plan.season, week=plan.week
+    )
+    return ByeInputs(
+        week=plan.week,
+        games=games,
+        ros=ros.items,
+        ros_files=tuple(ros.files_ok),
+        matchups=services.sleeper.get_matchups,
+        buckets=lambda lid: services.store.latest_distribution_params(lid),
+        agent_client=services.agent_client,
+        model=settings.roster_planner_model,
+        store=services.store,
+    )
+
+
+def _waiver_inputs(
+    plan: Plan,
+    settings: Settings,
+    services: Services,
+    players: dict[str, Player],
+    games: Sequence[Game],
+    now: datetime,
+) -> WaiverInputs:
+    weekly, weekly_files = _projections(settings, players, plan.season, plan.week)
+    ros = import_projections_dir(
+        settings.ros_projections_dir, Matcher(players), season=plan.season, week=plan.week
+    )
+    usage = None
+    if services.stats is not None:
+        try:
+            usage = usage_changes(services.stats(players, plan.season))
+        except (HttpError, SourceError) as exc:
+            log.warning("nflverse usage unavailable: %s", exc)
+    return WaiverInputs(
+        week=plan.week,
+        games=games,
+        weekly=weekly,
+        weekly_files=weekly_files,
+        ros=ros.items,
+        ros_files=tuple(ros.files_ok),
+        trending=_trending(services.sleeper),
+        usage=usage,
+        matchups=lambda lid: services.sleeper.get_matchups(lid, plan.week),
+        buckets=lambda lid: services.store.latest_distribution_params(lid),
+        run_time=settings.waiver_run_time_for,
+        agent_client=services.agent_client,
+        model=settings.waiver_agent_model,
+        store=services.store,
+        now=now,
+    )
 
 
 def _lineup_inputs(

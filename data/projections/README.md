@@ -21,8 +21,19 @@ it's just an all-zero stat line):
   `pass_cmp`, `pass_yd`, `pass_td`, `pass_int`, `pass_2pt`, `rush_att`, `rush_yd`, `rush_td`,
   `rush_2pt`, `rec_tgt`, `rec`, `rec_yd`, `rec_td`, `rec_2pt`, `fum_lost`
 
-Kicker and defense/special-teams projections aren't supported yet — their stat shapes (field
-goal distance, points allowed) are structurally different from skill positions.
+Kickers and team defenses (`pos` of `K`, or `DEF`/`DST`/`D/ST`) are accepted with only
+`proj_pts`: that total is used exactly as the source gives it, **not** re-scored for your
+league (nothing here scores kicker or defense stats yet). A defense row is matched by its
+`team` column, or by a name like `Buffalo Bills` or `Bills D/ST`. Waiver streaming (QB, DEF, K)
+uses these rows.
+
+## Rest-of-season projections (`ros/`)
+
+Waiver values need rest-of-season projections: drop a consensus ROS export in
+`data/projections/ros/` (configurable via `ROS_PROJECTIONS_DIR`), same columns, with each stat
+being the player's **total from this week through the end of the regular season**. Those
+totals are spread evenly over the player's team's remaining games (byes from the schedule).
+Replace the file each week; like the weekly CSVs, these are gitignored.
 
 ## Example
 

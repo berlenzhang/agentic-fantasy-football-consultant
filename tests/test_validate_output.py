@@ -17,6 +17,7 @@ from ffa.validate.output import (
     RosterFacts,
     approve_lineup,
     fallback_lineup,
+    validate_claim,
     validate_lineup,
 )
 
@@ -329,3 +330,27 @@ def test_a_rejection_must_belong_to_a_run_in_the_same_league(store: StateStore) 
         store.log_rejection(
             league_id=LEAGUE_ID, run_id=run_id, agent="lineup", attempt=1, payload={}, violations=[]
         )
+
+
+# -- waiver claims -------------------------------------------------------------------------------
+
+
+def claim_rules(add: str, drop: str | None, **fact_overrides: Any) -> list[tuple[str, str]]:
+    return [(v.rule, v.player_id or "") for v in validate_claim(add, drop, facts(**fact_overrides))]
+
+
+def test_a_claim_of_a_free_agent_for_one_of_mine_is_valid() -> None:
+    assert claim_rules("fa_wr", "wr2") == []
+    assert claim_rules("fa_wr", None) == []  # an open roster spot
+
+
+def test_a_claim_must_add_a_free_agent() -> None:
+    assert claim_rules("o_wr", "wr2") == [("free_agent_unavailable", "o_wr")]
+    assert claim_rules("wr1", "wr2") == [("free_agent_unavailable", "wr1")]
+    assert claim_rules("ghost", "wr2") == [("free_agent_unavailable", "ghost")]
+
+
+def test_a_claim_must_drop_my_own_unlocked_player() -> None:
+    assert claim_rules("fa_wr", "o_wr") == [("not_on_roster", "o_wr")]
+    assert claim_rules("fa_wr", "wr2", locked=frozenset({"wr2"})) == [("locked", "wr2")]
+    assert next(r for r, _ in claim_rules("wr2", "wr2")) == "duplicate"

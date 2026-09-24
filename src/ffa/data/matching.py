@@ -39,6 +39,7 @@ MIN_CONFIDENCE = 0.60  # default cut-off for "this item is about that player"
 WEAK_FLOOR = 0.30  # candidates weaker than this are noise, not worth reporting
 
 FANTASY_POSITIONS = frozenset({"QB", "RB", "WR", "TE", "K"})
+_DEFENSE_WORDS = frozenset({"D/ST", "DST", "DEF", "DEFENSE", "D"})
 _SUFFIXES = frozenset({"jr", "sr", "ii", "iii", "iv", "v"})
 
 EXACT_NAME = 0.85
@@ -176,6 +177,17 @@ class Matcher:
         for team_word in (nickname, city):
             for tail in ("defense", "dst", "d st"):
                 self._defense_phrases[f"{' '.join(tokenize(team_word))} {tail}"] = pid
+
+    def match_defense(self, team_or_name: str | None) -> MatchOutcome:
+        """A team defense by its team: Sleeper's defense players use the team code as their id
+        and have no full name, so they can't be matched by name like everyone else."""
+        code = normalize_team(team_or_name)
+        if code is None and team_or_name:  # "Bills D/ST", "Chiefs Defense"
+            words = [w for w in team_or_name.split() if w.upper() not in _DEFENSE_WORDS]
+            code = normalize_team(" ".join(words))
+        if code is not None and self._team_of.get(code) == code:
+            return MatchOutcome([Match(code, 0.99, "defense team")], [])
+        return MatchOutcome([], [f"no team defense for {team_or_name!r}"])
 
     # -- entry point ------------------------------------------------------------
 

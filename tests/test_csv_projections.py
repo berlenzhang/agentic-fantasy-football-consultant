@@ -171,3 +171,35 @@ def test_source_name_is_the_filename(tmp_path: Path, matcher: Matcher) -> None:
     csv_path = write_csv(tmp_path / "fantasypros_2026_wk03.csv", "player,pos\nJosh Allen,QB\n")
     source = CsvProjectionSource(csv_path, matcher)
     assert source.name == "fantasypros_2026_wk03.csv"
+
+
+def test_defense_and_kicker_rows_carry_the_sources_own_points(tmp_path: Path) -> None:
+    players = {
+        **PLAYERS,
+        "BUF": Player.model_validate(
+            {
+                "player_id": "BUF",
+                "first_name": "Buffalo",
+                "last_name": "Bills",
+                "team": "BUF",
+                "position": "DEF",
+            }
+        ),
+        "9": player("9", "Tyler Bass", "BUF", "K"),
+    }
+    path = write_csv(
+        tmp_path / "p.csv",
+        "player,team,pos,proj_pts\n"
+        "Buffalo Bills,BUF,DST,8.5\n"
+        "Bills D/ST,,D/ST,7.0\n"
+        "Tyler Bass,BUF,K,9.1\n",
+    )
+    batch = CsvProjectionSource(path, Matcher(players)).fetch(season=2026, week=3)
+    # a defense is matched by its team (Sleeper's DEF player id is the team code): by the team
+    # column, or without one by the name; the kicker by name like any other player
+    assert [(i.player_id, i.projected_points, i.match_method) for i in batch.items] == [
+        ("BUF", 8.5, "defense team"),
+        ("BUF", 7.0, "defense team"),
+        ("9", 9.1, "name+team"),
+    ]
+    assert batch.unmatched == []

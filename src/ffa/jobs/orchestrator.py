@@ -7,7 +7,9 @@ testable function of its inputs. ``jobs/runner.py`` carries a :class:`Plan` out.
 Two triggers, matching the two kinds of cron entry (see .github/workflows/):
 
 * **morning** (once a day, 7am local): the job follows the local weekday during the season —
-  Tuesday waiver prep, Wednesday-Friday lock reminder (Thursday games lock early), Monday
+  Tuesday waiver prep (ranked claims with FAAB bids, QB/DEF/K streams, bye-week heads-ups and
+  reminders), Wednesday-Friday lock
+  reminder (Thursday games lock early), Monday
   recap, daily otherwise. Out of season (preseason, offseason) it is always the plain daily.
 * **poll** (every 15 minutes through Sunday and Monday games): the Sunday **pre-kickoff** run
   at about T-90 minutes for each kickoff slate, its **backup** 30 minutes later (only if the
@@ -36,14 +38,21 @@ Step = Literal[
     "lineup_agent",
     "inactives",
     "weather",
-    "waiver_watch",
+    "waivers",
+    "waiver_agent",
+    "byes",
+    "roster_planner",
     "lock_list",
     "recap",
     "leverage",
+    "transactions",
+    "watch_digest",
     "email",
     "push",
 ]
-AGENT_STEPS: frozenset[Step] = frozenset({"news_agent", "editor", "lineup_agent"})
+AGENT_STEPS: frozenset[Step] = frozenset(
+    {"news_agent", "editor", "lineup_agent", "waiver_agent", "roster_planner"}
+)
 
 IN_SEASON = frozenset({"regular", "post"})
 
@@ -55,6 +64,10 @@ POLL_TOLERANCE = timedelta(minutes=15)
 BACKUP_DELAY = timedelta(minutes=30)
 # Kickoffs this close together share one pre-kickoff run (4:05 and 4:25 PM ET are one slate).
 SLATE_GAP = timedelta(minutes=30)
+# The transaction watch runs when a poll finds it's been this long since the last one. Polls come
+# every 15 minutes on game days and every 3 hours otherwise, so a little slack is subtracted.
+WATCH_INTERVAL = timedelta(hours=3)
+WATCH_SEASONS = frozenset({"pre", "regular", "post"})
 
 
 class JobType(StrEnum):
@@ -65,18 +78,32 @@ class JobType(StrEnum):
     PREGAME_BACKUP = "pregame_backup"
     MONDAY_RECAP = "monday_recap"
     LIVE_LEVERAGE = "live_leverage"
+    TRANSACTION_WATCH = "transaction_watch"
 
 
 STEPS: dict[JobType, frozenset[Step]] = {
-    JobType.DAILY: frozenset({"news_agent", "editor", "email"}),
-    JobType.WAIVER_PREP: frozenset({"news_agent", "editor", "waiver_watch", "email"}),
+    JobType.DAILY: frozenset({"news_agent", "editor", "watch_digest", "email"}),
+    JobType.WAIVER_PREP: frozenset(
+        {
+            "news_agent",
+            "editor",
+            "waivers",
+            "waiver_agent",
+            "byes",
+            "roster_planner",
+            "watch_digest",
+            "email",
+        }
+    ),
     JobType.LOCK_REMINDER: frozenset(
-        {"news_agent", "editor", "lineup_agent", "lock_list", "email"}
+        {"news_agent", "editor", "lineup_agent", "lock_list", "watch_digest", "email"}
     ),
     JobType.PREGAME: frozenset(
         {"inactives", "weather", "news_agent", "editor", "lineup_agent", "push", "email"}
     ),
-    JobType.MONDAY_RECAP: frozenset({"news_agent", "editor", "recap", "email"}),
+    JobType.MONDAY_RECAP: frozenset({"news_agent", "editor", "recap", "watch_digest", "email"}),
+    # Code only: which transactions matter is a fixed rule (rule 1), not interpretation.
+    JobType.TRANSACTION_WATCH: frozenset({"transactions", "push"}),
     # Code only: which swap raises win probability is arithmetic (rule 1), not interpretation.
     JobType.LIVE_LEVERAGE: frozenset({"leverage", "push"}),
 }
@@ -142,18 +169,26 @@ def plan_poll(
     games: Sequence[Game],
     handled: Callable[[str], bool],
     live_leverage: bool = False,
+    last_watch: datetime | None = None,
 ) -> list[Plan]:
-    """What a game-day poll should do right now: nothing, a pre-kickoff run (primary or
-    backup), live leverage, or a pre-kickoff run and then live leverage.
+    """What a poll should do right now, in order: a pre-kickoff run (primary or backup), the
+    transaction watch, live leverage — any of them, or nothing.
 
     ``handled(run_key)`` says whether a pre-kickoff run for that slate already succeeded for
-    every league (the store knows; this module doesn't read it).
+    every league, and ``last_watch`` when the transaction watch last started (the store knows;
+    this module doesn't read it).
     """
+    watch_due = last_watch is None or now - last_watch >= WATCH_INTERVAL - POLL_TOLERANCE
+    watch = (
+        [Plan(JobType.TRANSACTION_WATCH, int(state.season), state.week, "transaction watch")]
+        if watch_due and state.season_type in WATCH_SEASONS
+        else []
+    )
     if state.season_type not in IN_SEASON:
-        return []
+        return watch
     week = current_week(games, now)
     if week is None:
-        return []
+        return watch
     season = int(state.season)
     this_week = week_games(games, week)
     plans: list[Plan] = []
@@ -171,6 +206,7 @@ def plan_poll(
             plans.append(plan)
         break  # slates are hours apart once grouped: at most one is in its window
 
+    plans += watch
     if live_leverage and _games_on(this_week, now):
         plans.append(Plan(JobType.LIVE_LEVERAGE, season, week, "games on: live leverage"))
     return plans

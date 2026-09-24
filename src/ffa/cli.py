@@ -21,15 +21,16 @@ from ffa.data.matching import MIN_CONFIDENCE, Matcher
 from ffa.data.news import SourceError
 from ffa.data.news_service import NewsService
 from ffa.data.news_view import items_touching, render_news
-from ffa.data.nflverse_stats import NflverseStatsSource
+from ffa.data.nflverse_stats import NflverseStatsSource, WeeklyActual
 from ffa.data.projections import ProjectionError
-from ffa.data.schedule import Game, NflverseScheduleSource
+from ffa.data.schedule import Game, NflverseScheduleSource, current_week
 from ffa.data.weather import OpenMeteoClient
 from ffa.email.digest import build_message, sample_digest
 from ffa.email.dryrun import DEFAULT_OUT_DIR, FileProvider
 from ffa.email.provider import EmailError, EmailProvider
 from ffa.email.resend import ResendProvider
 from ffa.http import HttpError
+from ffa.jobs.bye_view import render_grid
 from ffa.jobs.daily import DailyError, run_daily
 from ffa.jobs.healthcheck import HealthcheckClient
 from ffa.jobs.orchestrator import Plan, Trigger, plan_morning, plan_poll
@@ -38,9 +39,11 @@ from ffa.jobs.schedule_gate import TargetTime, is_target_window, parse_local_tim
 from ffa.push.dryrun import FilePushProvider
 from ffa.push.ntfy import NtfyProvider
 from ffa.push.provider import PushProvider
+from ffa.sim.byes import build_grid
 from ffa.sim.variance import DEFAULT_MIN_SAMPLE, compute_distribution_params
+from ffa.sim.waivers import fantasy_points, season_model
 from ffa.sleeper import SleeperClient
-from ffa.sleeper.models import NflState
+from ffa.sleeper.models import NflState, Player
 from ffa.sleeper.roster_view import build_roster_view, render_roster
 from ffa.store.state import StateStore
 
@@ -666,6 +669,59 @@ def daily(
         hc.ping_success()
 
 
+@app.command(name="bye-grid")
+def bye_grid(
+    league_id: LeagueOption = None,
+    refresh: Annotated[
+        bool, typer.Option("--refresh", help="Ignore cached responses and re-fetch.")
+    ] = False,
+) -> None:
+    """Show your roster week by week: byes, injuries, unfillable slots, and projected points
+    short of full strength (with rest-of-season projections imported)."""
+    settings = get_settings()
+    if not settings.sleeper_username:
+        raise typer.BadParameter("SLEEPER_USERNAME is not set.")
+    leagues = _resolve_leagues(league_id)
+    try:
+        with sleeper_client(refresh=refresh) as sleeper:
+            user = sleeper.get_user(settings.sleeper_username)
+            if user is None:
+                raise typer.BadParameter(f"Sleeper has no user {settings.sleeper_username!r}.")
+            players = sleeper.get_players()
+            state = sleeper.get_nfl_state()
+            season = int(state.season)
+            with schedule_source(refresh=refresh) as schedule:
+                games = schedule.fetch(season=season)
+            week = current_week(games, _utcnow()) or state.week
+            ros = import_projections_dir(
+                settings.ros_projections_dir, Matcher(players), season=season, week=week
+            ).items
+            for lid in leagues:
+                league = sleeper.get_league(lid)
+                mine = next(
+                    (r for r in sleeper.get_rosters(lid) if r.is_owned_by(user.user_id)), None
+                )
+                if mine is None:
+                    typer.echo(f"{league.name}: you have no roster here")
+                    continue
+                slots = league.starter_slots
+                rates = None
+                if ros:
+                    points = fantasy_points(ros, league.scoring_settings, players)
+                    rates = dict(
+                        season_model(points, players, games, from_week=week, slots=slots).rate
+                    )
+                grid = build_grid(
+                    mine.players, players, games, slots, current_week=week, rates=rates
+                )
+                typer.echo(f"{league.name} — from week {week}")
+                typer.echo(render_grid(grid, players))
+                typer.echo("")
+    except (HttpError, SourceError) as exc:
+        typer.echo(f"error: {exc}", err=True)
+        raise typer.Exit(1) from exc
+
+
 @app.command()
 def orchestrate(
     trigger: Annotated[
@@ -817,7 +873,15 @@ def _plans(
                 return False
         return True
 
-    return plan_poll(now, state=state, games=games, handled=handled, live_leverage=live_leverage)
+    starts = [run.started for lid in leagues if (run := store.latest_run(lid, "transaction_watch"))]
+    return plan_poll(
+        now,
+        state=state,
+        games=games,
+        handled=handled,
+        live_leverage=live_leverage,
+        last_watch=max(starts) if starts else None,
+    )
 
 
 def _run_plan(
@@ -849,6 +913,7 @@ def _run_plan(
                 agent_client=agent,
                 push=push,
                 weather=weather,
+                stats=_fetch_stats if "waivers" in plan.steps else None,
             )
             return execute(plan, settings, leagues, services, games, now)
     finally:
@@ -857,6 +922,11 @@ def _run_plan(
             push.close()
         if weather is not None:
             weather.close()
+
+
+def _fetch_stats(players: dict[str, Player], season: int) -> list[WeeklyActual]:
+    with nflverse_stats_source(Matcher(players), season=season) as source:
+        return source.fetch()
 
 
 def _report(outcome: RunOutcome, dry_run: bool) -> bool:
@@ -875,6 +945,14 @@ def _report(outcome: RunOutcome, dry_run: bool) -> bool:
             typer.echo(f"push {verb} {outcome.daily.pushed.provider}")
         if outcome.daily.sent is not None:
             typer.echo(f"digest {verb} {outcome.daily.sent.provider}")
+    for watch in outcome.watch:
+        what = (
+            "seeded the season's transactions"
+            if watch.seeded
+            else f"{len(watch.alerts)} new alert(s)"
+        )
+        typer.echo(f"{watch.league_id}: {watch.status}, {watch.reason or what}")
+        failed = failed or watch.status == "failed"
     for lev in outcome.leverage:
         typer.echo(f"{lev.league_id}: {lev.status} {lev.line or lev.reason or 'no swap'}")
         failed = failed or lev.status == "failed"
