@@ -33,10 +33,15 @@ uv run ffa simulate                          # deterministic lineup/matchup simu
 uv run ffa advise                            # generate recommendations
 uv run ffa send-email --dry-run              # render the digest (not yet wired to real recommendations)
 uv run ffa email-test --dry-run              # send a sample digest, to preview the templates
-uv run ffa daily --dry-run                   # ingest, gate, News + Editor agents, email (real, wired)
+uv run ffa daily --dry-run                   # ingest, gate, research fan-out + Editor, email
 uv run ffa bye-grid                          # your roster week by week: byes, injuries, points short
 uv run ffa orchestrate --trigger morning --dry-run  # today's job: daily/waiver prep/lock reminder/recap
 uv run ffa orchestrate --trigger poll --dry-run     # game day: T-90 pre-kickoff (+backup), live leverage
+uv run ffa orchestrate --no-skeptic --dry-run       # the same, without the Skeptic's review (backtesting)
+uv run ffa orchestrate --trade-sim --dry-run        # Thursday: add simulated acceptance odds (prototype)
+uv run ffa status                                   # last run per job, health, today's spend (no network)
+uv run ffa backtest --weeks 1-14                    # replay last season: you vs baseline vs agents
+uv run ffa backtest --variants actual,baseline      # the free half (no model calls)
 uv run ffa healthcheck-test --fail           # ping Healthchecks.io directly, to test alerting
 ```
 

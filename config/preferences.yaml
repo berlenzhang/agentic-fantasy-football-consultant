@@ -1,0 +1,21 @@
+# Your preferences, per league (src/ffa/preferences.py).
+#
+# risk_tolerance: conservative | balanced | aggressive
+#   conservative  protect a likely win sooner (floor lineups above a 55% win probability) and
+#                 chase upside only as a big underdog (below 30%); no top-tier FAAB bids.
+#   balanced      the defaults (SCOUT_FAVORITE_THRESHOLD / SCOUT_UNDERDOG_THRESHOLD).
+#   aggressive    floor only above 75%, ceiling below 50%.
+#
+# untouchable_players: never offered in a trade idea. Sleeper ids or full names. Adds to the
+# UNTOUCHABLE_PLAYERS setting; a league's list adds to the defaults' list.
+#
+# League ids are Sleeper's (quote them). A league not listed here uses the defaults.
+
+defaults:
+  risk_tolerance: balanced
+  untouchable_players: []
+
+leagues: {}
+#  "123456789012345678":
+#    risk_tolerance: aggressive
+#    untouchable_players: ["Ja'Marr Chase"]

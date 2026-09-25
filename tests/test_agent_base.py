@@ -6,6 +6,8 @@ going through the real SDK's own HTTP layer) keeps these tests fast and independ
 the SDK's own transport, which isn't code this project owns or needs to re-test.
 """
 
+import asyncio
+import threading
 from types import SimpleNamespace
 from typing import Any
 
@@ -275,3 +277,80 @@ def test_from_settings_requires_an_api_key() -> None:
     settings = Settings(_env_file=None, anthropic_api_key="")  # type: ignore[call-arg]
     with pytest.raises(AgentError, match="ANTHROPIC_API_KEY"):
         AgentClient.from_settings(settings)
+
+
+# -- concurrency: the cap holds across requests in flight ---------------------------------------
+
+
+class SlowMessages:
+    """Holds each request until released, so tests control what is in flight at once."""
+
+    def __init__(self, reply: Any) -> None:
+        self.reply = reply
+        self.release = threading.Event()
+        self.started = threading.Semaphore(0)
+        self.calls = 0
+
+    def create(self, **kwargs: Any) -> Any:
+        self.calls += 1
+        self.started.release()
+        self.release.wait(timeout=5)
+        return self.reply
+
+
+def test_concurrent_requests_cannot_overshoot_the_cap_together() -> None:
+    # each request's worst case is about $0.06 on sonnet (6,000 output tokens at $10/M, plus the
+    # prompt); with a $0.10 cap one fits, and a second in flight at once would overshoot
+    reply = response([tool_use({"ok": True, "note": "fine"})], u=usage(100, 50))
+    messages = SlowMessages(reply)
+    client = AgentClient(client=SimpleNamespace(messages=messages), daily_cap_usd=0.10)
+
+    def request(label: str) -> Any:
+        return client.astructured(
+            model="claude-sonnet-5",
+            system="s",
+            user="u",
+            output_model=Result,
+            max_tokens=6_000,
+            label=label,
+        )
+
+    async def both() -> list[Result | BaseException]:
+        first = asyncio.create_task(request("a"))
+        await asyncio.to_thread(messages.started.acquire)  # the first is now in flight
+        second = asyncio.create_task(request("b"))
+        await asyncio.sleep(0.05)
+        messages.release.set()
+        return list(await asyncio.gather(first, second, return_exceptions=True))
+
+    first, second = asyncio.run(both())
+    assert isinstance(first, Result)
+    assert isinstance(second, CostCapExceeded)
+    assert messages.calls == 1 and client.spent_usd < 0.10
+
+
+def test_alone_a_request_starts_whenever_spend_is_under_the_cap() -> None:
+    # the original rule, unchanged for sequential callers: no in-flight reservations to add up
+    client = AgentClient(
+        client=fake_client([response([tool_use({"ok": True, "note": "x"})])]),
+        daily_cap_usd=0.10,
+        already_spent_usd=0.099,
+    )
+    result = client.structured(
+        model=MODEL, system="s", user="u", output_model=Result, max_tokens=100_000
+    )
+    assert result.ok
+
+
+def test_every_call_records_its_label_and_latency() -> None:
+    client = AgentClient(
+        client=fake_client([response([tool_use({"ok": True, "note": "x"})])]), daily_cap_usd=1.0
+    )
+    asyncio.run(
+        client.astructured(
+            model=MODEL, system="s", user="u", output_model=Result, label="researcher:42"
+        )
+    )
+    [record] = client.calls_for("researcher:42")
+    assert record.latency_s >= 0 and record.usage.total_tokens == 15
+    assert client.calls_for("someone-else") == []

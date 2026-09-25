@@ -76,8 +76,8 @@ class FallbackInvalid(RuntimeError):
 class RosterFacts:
     """What a recommendation is checked against, for one league (rule 5) and one week.
 
-    ``bye_teams`` and ``locked`` (player ids whose games have started) come from whoever has a
-    schedule; this package has no schedule source yet, so the caller supplies them.
+    ``bye_teams`` and ``locked`` (player ids whose games have started) come from the caller,
+    which reads them off the nflverse schedule (``data/schedule.py``).
     """
 
     league_id: str

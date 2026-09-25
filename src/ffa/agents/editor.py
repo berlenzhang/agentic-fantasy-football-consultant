@@ -2,11 +2,11 @@
 
 It never decides *whether* something matters or *which* email section an item belongs
 in — that is a fixed rule code applies before this agent ever runs (:func:`ffa.agents.
-news_agent.classify_news`'s ``act_now``/``monitor`` decides that; ``ignore`` items never
+researcher`'s ``act_now``/``monitor`` decides that; ``ignore`` items never
 reach here, and CLAUDE.md rule 1 keeps that mapping in code, not in a second model's
 judgment). What this agent is for: deciding *order* within a section, and writing a
 short headline and detail grounded only in the item it was given — nothing invented
-beyond what the News agent and the item's own text already established.
+beyond what research and the item's own text already established.
 """
 
 from collections.abc import Sequence

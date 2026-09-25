@@ -30,6 +30,7 @@ from ffa.data.weather import GameWeather, OpenMeteoClient, weather_evidence
 from ffa.email.content import DigestItem
 from ffa.email.provider import EmailProvider
 from ffa.http import HttpError
+from ffa.jobs.close_calls import ForecasterConfig
 from ffa.jobs.daily import (
     DailyError,
     DailyResult,
@@ -38,7 +39,10 @@ from ffa.jobs.daily import (
     LeagueExtras,
     run_daily,
 )
+from ffa.jobs.negotiation import NegotiationConfig
 from ffa.jobs.orchestrator import SLATE_GAP, JobType, Plan
+from ffa.jobs.research import ResearchSources
+from ffa.jobs.skeptic_step import SkepticConfig
 from ffa.jobs.steps import (
     BYE_CHANNEL,
     AuditInputs,
@@ -55,7 +59,9 @@ from ffa.jobs.steps import (
     waiver_step,
     weather_items,
 )
-from ffa.jobs.transaction_watch import WatchOutcome, run_transaction_watch
+from ffa.jobs.transaction_watch import WatchOutcome, run_transaction_watch, waiver_targets
+from ffa.logs import log_context
+from ffa.preferences import load_preferences
 from ffa.push.provider import PushError, PushMessage, PushProvider
 from ffa.sim.leverage import LivePlayer, evaluate_leverage, fraction_left, live_players
 from ffa.sim.scout import (
@@ -201,6 +207,7 @@ def execute(
         agent_client=services.agent_client,
         now=now,
         options=options,
+        research=_research_sources(plan, settings, services, players, games, league_ids, now),
     )
     if result.sent is not None and listed:
         services.store.mark_watch_alerts_emailed(listed)
@@ -220,6 +227,33 @@ def _watch_digest(ctx: LeagueContext, store: StateStore, listed: list[int]) -> L
     return LeagueExtras(fyi=items)
 
 
+def _research_sources(
+    plan: Plan,
+    settings: Settings,
+    services: Services,
+    players: dict[str, Player],
+    games: Sequence[Game],
+    league_ids: Sequence[str],
+    now: datetime,
+) -> ResearchSources:
+    """What the research fan-out's briefs are built from, beyond news: this week's schedule,
+    nflverse usage, Sleeper's trending adds, and each league's latest waiver advice."""
+    actuals: list[WeeklyActual] = []
+    if services.stats is not None:
+        try:
+            actuals = services.stats(players, plan.season)
+        except (HttpError, SourceError) as exc:
+            log.warning("nflverse stats unavailable for research: %s", exc)
+    return ResearchSources(
+        week=plan.week,
+        games=games,
+        actuals=actuals,
+        trending=_trending(services.sleeper),
+        waiver_advice={lid: waiver_targets(services.store, lid, now) for lid in league_ids},
+        targets_per_league=settings.research_waiver_targets,
+    )
+
+
 def _merge(parts: Sequence[LeagueExtras]) -> LeagueExtras:
     return LeagueExtras(
         action_needed=tuple(i for p in parts for i in p.action_needed),
@@ -227,6 +261,12 @@ def _merge(parts: Sequence[LeagueExtras]) -> LeagueExtras:
         fyi=tuple(i for p in parts for i in p.fyi),
         notes=tuple(n for p in parts for n in p.notes),
         push_lines=tuple(line for p in parts for line in p.push_lines),
+        # one key (or None) per line, kept aligned when a part keys only some of its lines
+        push_keys=tuple(
+            p.push_keys[i] if i < len(p.push_keys) else None
+            for p in parts
+            for i in range(len(p.push_lines))
+        ),
         urgent=any(p.urgent for p in parts),
         degraded_flags=tuple(f for p in parts for f in p.degraded_flags),
     )
@@ -303,6 +343,7 @@ def _trade_inputs(
         raise SourceError("no FantasyCalc client configured")
 
     return TradeInputs(
+        preferences=load_preferences(settings.preferences_file),
         week=plan.week,
         games=games,
         ros=ros.items,
@@ -316,6 +357,17 @@ def _trade_inputs(
         agent_client=services.agent_client,
         model=settings.trade_analyst_model,
         store=services.store,
+        negotiation=(
+            NegotiationConfig(
+                services.agent_client,
+                settings.trade_sim_model,
+                services.store,
+                runs=settings.trade_sim_runs,
+                concurrency=settings.research_concurrency,
+            )
+            if settings.trade_sim_enabled
+            else None
+        ),
     )
 
 
@@ -399,6 +451,7 @@ def _waiver_inputs(
         except (HttpError, SourceError) as exc:
             log.warning("nflverse usage unavailable: %s", exc)
     return WaiverInputs(
+        preferences=load_preferences(settings.preferences_file),
         week=plan.week,
         games=games,
         weekly=weekly,
@@ -414,7 +467,14 @@ def _waiver_inputs(
         model=settings.waiver_agent_model,
         store=services.store,
         now=now,
+        skeptic=_skeptic(settings, services),
     )
+
+
+def _skeptic(settings: Settings, services: Services) -> SkepticConfig | None:
+    if not settings.skeptic_enabled:
+        return None
+    return SkepticConfig(services.agent_client, settings.skeptic_model, services.store)
 
 
 def _lineup_inputs(
@@ -428,7 +488,21 @@ def _lineup_inputs(
 ) -> LineupInputs:
     projections, files = _projections(settings, players, plan.season, plan.week)
     evidence: list[Evidence] = weather_evidence(forecasts)
+    forecasters, actuals = None, []
+    if settings.forecasters_enabled:
+        forecasters = ForecasterConfig(
+            services.agent_client,
+            settings.forecaster_model,
+            services.store,
+            concurrency=settings.research_concurrency,
+        )
+        if services.stats is not None:
+            try:
+                actuals = services.stats(players, plan.season)
+            except (HttpError, SourceError) as exc:
+                log.warning("nflverse stats unavailable for the forecasters: %s", exc)
     return LineupInputs(
+        preferences=load_preferences(settings.preferences_file),
         week=plan.week,
         games=games,
         projections=projections,
@@ -441,6 +515,9 @@ def _lineup_inputs(
         store=services.store,
         config=ScoutConfig.from_settings(settings),
         now=now,
+        skeptic=_skeptic(settings, services),
+        forecasters=forecasters,
+        actuals=actuals,
     )
 
 
@@ -475,9 +552,10 @@ def run_leverage(
             outcomes.append(LeverageOutcome(lid, run_id, "degraded", reason="no projections"))
             continue
         try:
-            outcome, key = _league_leverage(
-                lid, run_id, plan, services, user.user_id, players, projections, games, now, n
-            )
+            with log_context(league_id=lid, run_id=run_id):
+                outcome, key = _league_leverage(
+                    lid, run_id, plan, services, user.user_id, players, projections, games, now, n
+                )
         except HttpError as exc:
             store.finish_run(run_id, status="failed", degraded_flags=[f"sleeper:{exc}"])
             outcomes.append(LeverageOutcome(lid, run_id, "failed", reason=str(exc)))

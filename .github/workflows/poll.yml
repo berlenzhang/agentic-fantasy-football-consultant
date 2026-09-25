@@ -90,10 +90,32 @@ jobs:
           NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
           NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          POSTMARK_SERVER_TOKEN: ${{ secrets.POSTMARK_SERVER_TOKEN }}
+          POSTMARK_FROM: ${{ secrets.POSTMARK_FROM }}
+          FEEDBACK_NTFY_TOPIC: ${{ secrets.FEEDBACK_NTFY_TOPIC }}
+          LOG_FORMAT: json
+          LOG_LEVEL: INFO
           LIVE_LEVERAGE: ${{ secrets.LIVE_LEVERAGE }}
           TRADE_DEADLINE: ${{ secrets.TRADE_DEADLINE }}
           WAIVER_RUN_TIME: ${{ secrets.WAIVER_RUN_TIME }}
           WAIVER_AGENT_MODEL: ${{ secrets.WAIVER_AGENT_MODEL }}
+          LINEUP_CANDIDATES: ${{ secrets.LINEUP_CANDIDATES }}
+          LINEUP_CLOSE_CALL_GAP: ${{ secrets.LINEUP_CLOSE_CALL_GAP }}
+          LINEUP_TOSS_UP_GAP: ${{ secrets.LINEUP_TOSS_UP_GAP }}
+          RESEARCH_CONCURRENCY: ${{ secrets.RESEARCH_CONCURRENCY }}
+          RESEARCH_WAIVER_TARGETS: ${{ secrets.RESEARCH_WAIVER_TARGETS }}
+          SKEPTIC_ENABLED: ${{ secrets.SKEPTIC_ENABLED }}
+          SKEPTIC_MODEL: ${{ secrets.SKEPTIC_MODEL }}
+          FORECASTERS_ENABLED: ${{ secrets.FORECASTERS_ENABLED }}
+          FORECASTER_MODEL: ${{ secrets.FORECASTER_MODEL }}
+          TRADE_SIM_ENABLED: ${{ secrets.TRADE_SIM_ENABLED }}
+          TRADE_SIM_RUNS: ${{ secrets.TRADE_SIM_RUNS }}
+          TRADE_SIM_MODEL: ${{ secrets.TRADE_SIM_MODEL }}
+          ROSTER_AUDITOR_MODEL: ${{ secrets.ROSTER_AUDITOR_MODEL }}
+          ROSTER_PLANNER_MODEL: ${{ secrets.ROSTER_PLANNER_MODEL }}
+          ROS_PROJECTIONS_DIR: ${{ secrets.ROS_PROJECTIONS_DIR }}
+          TRADE_ANALYST_MODEL: ${{ secrets.TRADE_ANALYST_MODEL }}
+          UNTOUCHABLE_PLAYERS: ${{ secrets.UNTOUCHABLE_PLAYERS }}
           TIMEZONE: ${{ secrets.TIMEZONE }}
           DATA_DIR: ${{ github.workspace }}/state-data
         run: |

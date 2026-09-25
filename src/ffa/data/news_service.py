@@ -165,6 +165,11 @@ class NewsService:
     ) -> None:
         self.close()
 
+    def injury_report(self, *, season: int) -> NflverseInjurySource:
+        """The nflverse injury report for ``season``, on this service's robots-gated client
+        (the backtest reads past weeks from it)."""
+        return NflverseInjurySource(self._http, season=season)
+
     def sources(
         self, players: Mapping[str, Player], *, season: int, roster_ids: Iterable[str] = ()
     ) -> list[NewsSource]:

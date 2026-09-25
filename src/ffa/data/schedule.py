@@ -11,6 +11,10 @@ flex scheduling moves them). Same repository and GitHub REST API route as the in
 and weekly stats (see docs/news_sources.md): never the robots-disallowed ``/releases/download``
 URL, redirects robots-checked hop by hop. Kickoff times in the file (``gameday`` + ``gametime``)
 are US Eastern wall-clock time.
+
+Betting lines: ``spread_line`` (positive means the home team is favored, by that many points)
+and ``total_line`` (the over/under), as nflverse publishes them; blank until a line exists. Only
+the game-script forecaster reads them (``agents/forecasters.py``), through :func:`implied_points`.
 """
 
 import csv
@@ -58,6 +62,8 @@ class Game:
     roof: str  # outdoors, dome, closed, open, or "" when unknown
     stadium_id: str
     stadium: str
+    spread_line: float | None = None  # home team favored by this much (negative: away favored)
+    total_line: float | None = None
 
     @property
     def teams(self) -> frozenset[str]:
@@ -72,6 +78,20 @@ class Game:
         """``ATL at GB, Thu 8:15 PM ET``."""
         local = self.kickoff.astimezone(EASTERN)
         return f"{self.away_team} at {self.home_team}, {local:%a} {local:%-I:%M %p} ET"
+
+    def implied_points(self, team: str) -> float | None:
+        """Points the betting line implies for ``team``: half the total, plus half the spread
+        for the favorite (minus for the underdog). None without both lines."""
+        if self.spread_line is None or self.total_line is None or team not in self.teams:
+            return None
+        margin = self.spread_line if team == self.home_team else -self.spread_line
+        return (self.total_line + margin) / 2
+
+    def favored_by(self, team: str) -> float | None:
+        """How many points ``team`` is favored by (negative: the underdog by that many)."""
+        if self.spread_line is None or team not in self.teams:
+            return None
+        return self.spread_line if team == self.home_team else -self.spread_line
 
     def has_started(self, now: datetime) -> bool:
         return now >= self.kickoff
@@ -106,9 +126,18 @@ def parse_games(rows: Iterable[dict[str, str]], *, season: int) -> list[Game]:
                 roof=row.get("roof", "") or "",
                 stadium_id=row.get("stadium_id", "") or "",
                 stadium=row.get("stadium", "") or "",
+                spread_line=_number(row.get("spread_line")),
+                total_line=_number(row.get("total_line")),
             )
         )
     return sorted(games, key=lambda g: (g.kickoff, g.game_id))
+
+
+def _number(raw: str | None) -> float | None:
+    try:
+        return float(raw) if raw not in (None, "", "NA") else None
+    except ValueError:
+        return None
 
 
 # -- questions the Orchestrator asks ------------------------------------------------------------

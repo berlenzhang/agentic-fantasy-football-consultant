@@ -15,6 +15,7 @@ ranks by projected season points with a default tier, and says the agent didn't 
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
@@ -72,6 +73,9 @@ class RankedOption:
     tier: BidTier
     rationale: str
     sources: tuple[str, ...]
+    # The waiver agent doesn't rate its own confidence; options start neutral, and the Skeptic
+    # can lower it (agents/skeptic.py).
+    confidence: Literal["low", "medium", "high"] = "medium"
 
 
 @dataclass(frozen=True)

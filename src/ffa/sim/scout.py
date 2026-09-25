@@ -27,13 +27,13 @@ candidates' win probabilities reflects the lineups, not sampling noise. That is 
 (``ffa.data.projections.StatLine``), so a starter at any other position (DEF, K) is kept exactly
 as set, contributes zero to every lineup on both sides, and is listed in ``unmodeled``. A
 skill-position player with no projection is treated as projecting zero (listed in
-``unprojected``) — nothing here invents a number for him (rule 2). Byes are not known to this
-package yet (no schedule source): a bye-week player normally has no projection, which is how he
-ends up benched.
+``unprojected``) — nothing here invents a number for him (rule 2). Byes are the caller's to
+pass in ``unavailable`` (``jobs/steps.py`` reads them off the schedule); a bye-week player also
+normally has no projection.
 """
 
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol
 
 import numpy as np
@@ -100,6 +100,16 @@ class ScoutConfig:
             close_call_gap=settings.lineup_close_call_gap,
             n_candidates=settings.lineup_candidates,
         )
+
+
+def with_risk_shift(config: ScoutConfig, shift: float) -> ScoutConfig:
+    """Both posture thresholds moved by ``shift`` (a risk tolerance, ``ffa.preferences``),
+    kept inside (0.05, 0.95) and apart. Negative: floor sooner, ceiling later."""
+    if shift == 0:
+        return config
+    favorite = min(0.95, max(0.10, config.favorite_threshold + shift))
+    underdog = min(favorite - 0.05, max(0.05, config.underdog_threshold + shift))
+    return replace(config, favorite_threshold=favorite, underdog_threshold=underdog)
 
 
 def risk_posture(win_probability: float, config: ScoutConfig) -> Posture:

@@ -13,7 +13,9 @@ write (for example, a roster snapshot for a league that was never stored).
 One store belongs to one thread; open another for a second thread or process.
 """
 
+import itertools
 import json
+import secrets
 import sqlite3
 import uuid
 from collections.abc import Callable, Iterator, Sequence
@@ -128,6 +130,29 @@ class WatchAlert:
     sources: tuple[str, ...]
     created_at: datetime
     emailed_at: datetime | None
+
+
+FeedbackVote = Literal["up", "down"]
+FeedbackOutcome = Literal["recorded", "duplicate", "unknown_token"]
+# Opposite votes on one item this close together are what a link scanner (a mail filter that
+# follows every link) looks like, not a person changing their mind: both are set aside.
+SCANNER_WINDOW_SECONDS = 120
+
+
+@dataclass(frozen=True)
+class FeedbackResult:
+    """One item's feedback: the vote that counts (the latest), or ``suspect`` when the clicks
+    look like a link scanner's."""
+
+    token: str
+    league_id: str
+    run_id: str
+    section: str
+    headline: str
+    vote: FeedbackVote | None  # None when suspect
+    clicks: int
+    suspect: bool
+    last_clicked: datetime
 
 
 def _utcnow() -> datetime:
@@ -572,6 +597,44 @@ class StateStore:
         )
         return [_rejection(row) for row in rows]
 
+    # -- agent calls (cost and latency) ----------------------------------------------------
+
+    def record_agent_call(
+        self,
+        *,
+        league_id: str,
+        run_id: str,
+        agent: str,
+        label: str,
+        model: str,
+        tokens: int,
+        cost_usd: float,
+        latency_s: float,
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO agent_calls (league_id, run_id, agent, label, model, tokens, cost_usd,"
+            " latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                league_id,
+                run_id,
+                agent,
+                label,
+                model,
+                tokens,
+                cost_usd,
+                round(latency_s * 1000),
+                _iso(self._now()),
+            ),
+        )
+
+    def agent_calls_for_run(self, run_id: str) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT agent, label, model, tokens, cost_usd, latency_ms FROM agent_calls"
+            " WHERE run_id = ? ORDER BY id",
+            (run_id,),
+        )
+        return [dict(row) for row in rows]
+
     # -- transaction watch ---------------------------------------------------------------
 
     def record_transactions(
@@ -703,6 +766,87 @@ class StateStore:
                 self._conn.execute(
                     "UPDATE watch_alerts SET emailed_at = ? WHERE id = ?", (stamp, alert_id)
                 )
+
+    # -- feedback --------------------------------------------------------------------
+
+    def issue_feedback_token(
+        self, league_id: str, run_id: str, *, section: str, headline: str
+    ) -> str:
+        """A new random token naming one digest item, for its thumbs up/down links."""
+        token = secrets.token_urlsafe(12)
+        self._conn.execute(
+            "INSERT INTO feedback_links (token, league_id, run_id, section, headline, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (token, league_id, run_id, section, headline, _iso(self._now())),
+        )
+        return token
+
+    def record_feedback(
+        self, token: str, vote: FeedbackVote, *, clicked_at: datetime, message_id: str
+    ) -> FeedbackOutcome:
+        """Record one click. A token we never issued is refused (anyone who learns the feedback
+        topic could publish to it), and a message already recorded is a duplicate."""
+        if vote not in ("up", "down"):
+            raise ValueError(f"vote must be up or down, got {vote!r}")
+        link = self._conn.execute(
+            "SELECT league_id FROM feedback_links WHERE token = ?", (token,)
+        ).fetchone()
+        if link is None:
+            return "unknown_token"
+        cursor = self._conn.execute(
+            "INSERT INTO feedback (league_id, token, vote, clicked_at, message_id, collected_at)"
+            " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (message_id) DO NOTHING",
+            (link["league_id"], token, vote, _iso(clicked_at), message_id, _iso(self._now())),
+        )
+        return "recorded" if cursor.rowcount == 1 else "duplicate"
+
+    def feedback(self, league_id: str) -> list[FeedbackResult]:
+        """Every item in this league that got a click, newest first."""
+        rows = self._conn.execute(
+            "SELECT l.token, l.league_id, l.run_id, l.section, l.headline, f.vote, f.clicked_at"
+            " FROM feedback f JOIN feedback_links l ON l.token = f.token"
+            " WHERE l.league_id = ? ORDER BY f.clicked_at, f.feedback_id",
+            (league_id,),
+        ).fetchall()
+        by_token: dict[str, list[sqlite3.Row]] = {}
+        for row in rows:
+            by_token.setdefault(row["token"], []).append(row)
+        results = []
+        for token, clicks in by_token.items():
+            times = [datetime.fromisoformat(c["clicked_at"]) for c in clicks]
+            suspect = any(
+                a["vote"] != b["vote"] and abs((tb - ta).total_seconds()) <= SCANNER_WINDOW_SECONDS
+                for (a, ta), (b, tb) in itertools.combinations(zip(clicks, times, strict=True), 2)
+            )
+            last = clicks[-1]
+            results.append(
+                FeedbackResult(
+                    token,
+                    last["league_id"],
+                    last["run_id"],
+                    last["section"],
+                    last["headline"],
+                    None if suspect else last["vote"],
+                    len(clicks),
+                    suspect,
+                    times[-1],
+                )
+            )
+        return sorted(results, key=lambda r: r.last_clicked, reverse=True)
+
+    # -- status ----------------------------------------------------------------------
+
+    def latest_runs_by_job(self, league_id: str) -> dict[str, Run]:
+        """The newest run of each job for a league. Per-slate run keys (``pregame@<kickoff>``)
+        count as one job, ``pregame``."""
+        latest: dict[str, Run] = {}
+        for row in self._conn.execute(
+            "SELECT * FROM runs WHERE league_id = ? ORDER BY started DESC, rowid DESC",
+            (league_id,),
+        ):
+            run = _run(row)
+            latest.setdefault(run.job_type.split("@")[0], run)
+        return latest
 
 
 def _tendency(row: sqlite3.Row) -> ManagerTendency:

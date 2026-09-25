@@ -30,6 +30,11 @@ class DigestItem:
     sources: tuple[str, ...]
     player: str | None = None
     team: str | None = None
+    # A flagged warning shown with the item, e.g. the Skeptic's veto or serious concern.
+    caveat: str | None = None
+    # Thumbs up/down links (jobs/feedback.py), set only when FEEDBACK_NTFY_TOPIC is.
+    feedback_up: str | None = None
+    feedback_down: str | None = None
 
     def __post_init__(self) -> None:
         if not self.sources:

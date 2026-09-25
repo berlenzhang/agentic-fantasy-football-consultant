@@ -4,4 +4,11 @@
   {{ item.subtitle }}
 {% endif %}
   {{ item.detail }}
+{% if item.caveat %}
+  !! {{ item.caveat }}
+{% endif %}
   Source{{ "s" if item.sources|length > 1 else "" }}: {{ item.sources|join(", ") }}
+{% if item.feedback_up and item.feedback_down %}
+  Useful? Yes: {{ item.feedback_up }}
+          No:  {{ item.feedback_down }}
+{% endif %}

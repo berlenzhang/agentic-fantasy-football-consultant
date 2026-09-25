@@ -48,6 +48,16 @@ Not parsed — season and week come from `ffa import-projections --week` (defaul
 current NFL week), not the filename. A convention like `fantasypros_2026_wk03.csv` just keeps
 files distinguishable to you.
 
+## Backtest projections
+
+`ffa backtest` needs the consensus projections that were published *before* each past week,
+one folder per week: `data/projections/backtest/<season>/week01/*.csv`, `week02/`, ... (or
+`--projections-dir`). Same columns as above; team is the player's team *that* week. A week with
+no folder is skipped, never filled in: the backtest never builds a projection of its own. It can't
+check when a file was published, so the report flags every backtest as not guaranteed on this
+point: export them from a source that archives its projections by week, not one that has since
+revised them.
+
 ## Unmatched rows
 
 A row whose player name (plus team, when given) can't be tied to a Sleeper player is kept and

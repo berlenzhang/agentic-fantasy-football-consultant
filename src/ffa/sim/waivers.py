@@ -43,6 +43,7 @@ import numpy as np
 from ffa.data.nflverse_stats import WeeklyActual
 from ffa.data.projections import ProjectedStatLine
 from ffa.data.schedule import Game
+from ffa.preferences import RiskTolerance
 from ffa.sim.distributions import PlayerOutcome, sample_columns, sample_totals
 from ffa.sim.lineup import RosterCandidate, optimize_lineup
 from ffa.sim.scoring import score
@@ -138,14 +139,17 @@ class BidTier:
         return f"{self.name}: ${self.low}-${self.high}"
 
 
-def bid_tiers(state: WaiverState) -> tuple[BidTier, ...]:
+def bid_tiers(state: WaiverState, *, risk: RiskTolerance = "balanced") -> tuple[BidTier, ...]:
     """The bids the Waiver agent may choose from. FAAB tiers are fractions of the league
-    budget, capped at what I have left; a tier I can't afford at all isn't offered."""
+    budget, capped at what I have left; a tier I can't afford at all isn't offered, and a
+    conservative manager isn't offered the top one (``ffa.preferences``)."""
     if state.kind == "priority":
         return (BidTier("pass"), BidTier("claim"), BidTier("wait"))
     assert state.budget is not None and state.remaining is not None
     tiers = [BidTier("pass")]
     for name, low_frac, high_frac in _FAAB_TIERS:
+        if risk == "conservative" and name == _FAAB_TIERS[-1][0]:
+            continue
         low = round(state.budget * low_frac)
         high = max(low, round(state.budget * high_frac))
         if low > state.remaining:

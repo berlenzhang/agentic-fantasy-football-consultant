@@ -5,8 +5,14 @@
   <p class="item-who">{{ item.subtitle }}</p>
   {% endif %}
   <p class="item-detail">{{ item.detail }}</p>
+  {% if item.caveat %}
+  <p class="item-caveat">&#9888; {{ item.caveat }}</p>
+  {% endif %}
   <p class="item-sources">
     Source{{ "s" if item.sources|length > 1 else "" }}:
     {% for url in item.sources %}{% if url.startswith(("https://", "http://")) %}<a href="{{ url }}">{{ url }}</a>{% else %}{{ url }}{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
   </p>
+  {% if item.feedback_up and item.feedback_down %}
+  <p class="item-feedback">Was this useful? <a href="{{ item.feedback_up }}">&#128077; Yes</a> &middot; <a href="{{ item.feedback_down }}">&#128078; No</a></p>
+  {% endif %}
 </div>

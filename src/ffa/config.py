@@ -6,6 +6,7 @@
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import Field, field_validator
@@ -34,7 +35,11 @@ class Settings(BaseSettings):
     # Agents that interpret new information (CLAUDE.md agents/): a cheap model for the
     # News & Injury agent's classification, and a stronger one for the Editor agent's
     # ranking and payload writing. Both must be priced in agents/base.py's MODEL_PRICING.
-    news_agent_model: str = "claude-haiku-4-5"
+    news_agent_model: str = "claude-haiku-4-5"  # also every researcher in the research fan-out
+    # The research fan-out (jobs/research.py): how many researchers may call the model at once,
+    # and how many top waiver targets per league get one besides my rostered players.
+    research_concurrency: int = 4
+    research_waiver_targets: int = 5
     editor_agent_model: str = "claude-opus-5"
     # The Lineup agent, which only picks among optimizer-generated lineups (agents/
     # lineup_agent.py). Must be priced in MODEL_PRICING like the others.
@@ -44,6 +49,20 @@ class Settings(BaseSettings):
     waiver_agent_model: str = "claude-sonnet-5"
     # The Roster Planner (agents/bye_agent.py): picks fixes for bye/injury weeks in the grid.
     roster_planner_model: str = "claude-sonnet-5"
+    # The Skeptic (agents/skeptic.py): reviews lineup and waiver recommendations from the data
+    # alone and can lower their confidence and flag a caveat. Off for backtesting without it
+    # (`ffa orchestrate --no-skeptic` does the same for one run). Priced like the others.
+    skeptic_enabled: bool = True
+    skeptic_model: str = "claude-opus-5"
+    # Close start/sit calls (jobs/close_calls.py): three independent forecasters (usage, matchup,
+    # game script) on each of the Scout's close calls, agreement reported as confidence.
+    forecasters_enabled: bool = True
+    forecaster_model: str = "claude-sonnet-5"
+    # The trade negotiation simulator (jobs/negotiation.py), a prototype and off by default: AI
+    # stand-ins for each trade partner, TRADE_SIM_RUNS negotiations per Trade Analyst pick.
+    trade_sim_enabled: bool = False
+    trade_sim_runs: int = 5
+    trade_sim_model: str = "claude-haiku-4-5"
     # The Roster Auditor (agents/auditor_agent.py): prioritizes the weekly weakness report.
     roster_auditor_model: str = "claude-sonnet-5"
     # The Trade Analyst (agents/trade_agent.py): picks and pitches code-scored trade proposals.
@@ -78,7 +97,19 @@ class Settings(BaseSettings):
     # Resend's shared test sender only delivers to the account owner's own address, which is
     # this system's case; use a verified domain to send from your own.
     email_from: str = "ffa <onboarding@resend.dev>"
+    # A second provider, tried automatically when Resend fails (email/fallback.py). Postmark
+    # only sends from a verified sender signature: POSTMARK_FROM, else EMAIL_FROM.
+    postmark_server_token: str = ""
+    postmark_from: str = ""
     healthcheck_url: str = ""
+    # Thumbs up/down links in the digest publish to this ntfy topic (on NTFY_SERVER); every
+    # orchestrate run collects the clicks into the store (jobs/feedback.py). Must differ from
+    # NTFY_TOPIC. Empty: no feedback links.
+    feedback_ntfy_topic: str = ""
+    # Logs: "text" for a terminal, "json" (one object a line, with league_id/run_id/job) for
+    # GitHub Actions or a log collector.
+    log_format: Literal["text", "json"] = "text"
+    log_level: str = "WARNING"
 
     # Urgent pushes (Sunday pre-kickoff, live leverage) via ntfy. On public ntfy.sh anyone who
     # knows the topic can read it: pick a long random one, or use a token on a reserved topic.
@@ -116,8 +147,18 @@ class Settings(BaseSettings):
         default_factory=lambda: Path(__file__).resolve().parents[2] / "data" / "projections" / "ros"
     )
 
+    # Risk tolerance and untouchable players, per league (see config/preferences.yaml).
+    preferences_file: Path = Field(
+        default_factory=lambda: Path(__file__).resolve().parents[2] / "config" / "preferences.yaml"
+    )
+
     @field_validator(
-        "cache_dir", "data_dir", "news_feeds_file", "projections_dir", "ros_projections_dir"
+        "cache_dir",
+        "data_dir",
+        "news_feeds_file",
+        "projections_dir",
+        "ros_projections_dir",
+        "preferences_file",
     )
     @classmethod
     def _expand_home(cls, value: Path) -> Path:

@@ -47,6 +47,19 @@ class NflverseInjurySource:
         self._season = season
 
     def fetch(self, *, now: datetime) -> list[RawNewsItem]:
+        rows, updated = self.fetch_rows()
+        if not rows:
+            return []
+        latest = max(int(r["week"]) for r in rows)
+        return [
+            report_item(row, updated, now)
+            for row in rows
+            if int(row["week"]) == latest and row["position"] in FANTASY_POSITIONS
+        ]
+
+    def fetch_rows(self) -> tuple[list[dict[str, str]], datetime]:
+        """Every row of the season's file (every week so far), and when the file was last
+        refreshed. The backtest reads a past week from this; the rows carry no timestamps."""
         release = self._http.get_json(
             RELEASE_URL, headers={"Accept": "application/vnd.github+json"}, ttl=TTL
         )
@@ -55,25 +68,16 @@ class NflverseInjurySource:
         if asset is None:
             raise SourceError(f"nflverse has no {wanted} yet (the season may not have started)")
         updated = datetime.fromisoformat(asset["updated_at"])
-
         body = self._http.get_bytes(
             asset["url"],
             headers={"Accept": "application/octet-stream"},
             ttl=TTL,
             max_redirects=3,
         )
-        rows = list(csv.DictReader(io.StringIO(body.decode("utf-8-sig"))))
-        if not rows:
-            return []
-        latest = max(int(r["week"]) for r in rows)
-        return [
-            _item(row, updated, now)
-            for row in rows
-            if int(row["week"]) == latest and row["position"] in FANTASY_POSITIONS
-        ]
+        return list(csv.DictReader(io.StringIO(body.decode("utf-8-sig")))), updated
 
 
-def _item(row: dict[str, str], updated: datetime, now: datetime) -> RawNewsItem:
+def report_item(row: dict[str, str], updated: datetime, now: datetime) -> RawNewsItem:
     name, team, position = row["full_name"], row["team"], row["position"]
     status = row["report_status"]
     game = f"game status {status}" if status else "no game-day designation"

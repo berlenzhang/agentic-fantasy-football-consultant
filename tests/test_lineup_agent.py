@@ -244,7 +244,7 @@ def test_a_late_scratch_leads_to_a_cited_deviation(lineup_scenario: LineupScenar
 
     prompt = messages.calls[0]["messages"][0]["content"]
     assert "Mine WR Two scratched after pregame warmups" in prompt
-    assert "News agent: act_now" in prompt
+    assert "Research: act_now" in prompt
     assert f"Candidate {target.candidate_id}" in prompt and "benches Mine WR Two" in prompt
 
 

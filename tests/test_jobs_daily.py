@@ -147,10 +147,28 @@ def agent(replies: list[Any], *, cap: float = 10.0, already_spent: float = 0.0) 
     )
 
 
+# Research replies: player "1" has a news item, so his researcher asks the model; player "2" has
+# nothing new, so code answers for him without a call.
 ACT_NOW_CLASSIFICATION = tool_reply(
-    {"item_ids": [0], "actions": ["act_now"], "reasons": ["ruled out"]}
+    {
+        "status": "act_now",
+        "summary": "Nacua was ruled out.",
+        "summary_sources": ["N0"],
+        "item_ids": [0],
+        "item_actions": ["act_now"],
+        "item_reasons": ["ruled out"],
+    }
 )
-IGNORE_CLASSIFICATION = tool_reply({"item_ids": [0], "actions": ["ignore"], "reasons": ["routine"]})
+IGNORE_CLASSIFICATION = tool_reply(
+    {
+        "status": "no_change",
+        "summary": "No change from projections.",
+        "summary_sources": [],
+        "item_ids": [0],
+        "item_actions": ["ignore"],
+        "item_reasons": ["routine"],
+    }
+)
 EDITOR_REPLY = tool_reply(
     {
         "item_ids": [0],
@@ -219,7 +237,7 @@ def test_an_act_now_item_reaches_the_email_and_is_marked_sent(sleeper: SleeperCl
     assert (outcome.league_id, outcome.status) == (LID, "success")
     assert email.sent is not None and "Start Nacua" in email.sent.html
     assert result.sent is not None and result.sent.reference == "msg_1"
-    assert store.already_sent(LID, "news:1:https://example.com/a", channel="email")
+    assert store.already_sent(LID, "news:1:example.com/a", channel="email")
     run_row = store.get_run(outcome.run_id)
     assert run_row is not None and (run_row.status, run_row.tokens > 0) == ("success", True)
 
@@ -259,12 +277,22 @@ def test_every_news_source_down_skips_the_agent_and_degrades_the_run(
 
 
 def test_a_broken_agent_response_falls_back_to_a_note_not_a_crash(sleeper: SleeperClient) -> None:
-    bad = tool_reply({"item_ids": [], "actions": [], "reasons": []})  # fails coverage, twice
+    bad = tool_reply(  # classifies no item: fails coverage, twice
+        {
+            "status": "no_change",
+            "summary": "x",
+            "summary_sources": [],
+            "item_ids": [],
+            "item_actions": [],
+            "item_reasons": [],
+        }
+    )
     result, _store, email, _agent = run(sleeper, agent_replies=[bad, bad])
     (outcome,) = result.outcomes
-    assert outcome.status == "degraded" and "agent_unavailable" in (outcome.reason or "")
+    assert outcome.status == "degraded" and "research_incomplete" in (outcome.reason or "")
     assert email.sent is not None
-    assert "couldn't run today" in email.sent.text
+    assert "Research didn't run for Puka Nacua" in email.sent.text
+    assert result.research is not None and result.research.failed == 1
 
 
 def test_the_cost_cap_blocks_the_call_and_still_produces_a_deterministic_digest(
@@ -272,9 +300,9 @@ def test_the_cost_cap_blocks_the_call_and_still_produces_a_deterministic_digest(
 ) -> None:
     result, _store, email, agent_client = run(sleeper, cap=1.0, already_spent=1.0)
     (outcome,) = result.outcomes
-    assert outcome.status == "degraded" and "agent_unavailable" in (outcome.reason or "")
+    assert outcome.status == "degraded" and "research_incomplete" in (outcome.reason or "")
     assert agent_client.calls == []  # the cap refused the call before any request was sent
-    assert email.sent is not None and "couldn't run today" in email.sent.text
+    assert email.sent is not None and "daily cost cap reached" in email.sent.text
 
 
 # -- dedupe -----------------------------------------------------------------------------------
@@ -285,7 +313,7 @@ def test_a_second_run_does_not_re_alert_the_same_article(sleeper: SleeperClient)
     _result1, _store, _email1, _a1 = run(
         sleeper, agent_replies=[ACT_NOW_CLASSIFICATION, EDITOR_REPLY], store=store
     )
-    # The News agent still classifies it act_now again, but nothing survives to the editor.
+    # Research still classifies it act_now again, but nothing survives to the editor.
     result2, _store, email2, agent2 = run(
         sleeper, agent_replies=[ACT_NOW_CLASSIFICATION], store=store
     )
@@ -304,7 +332,7 @@ def test_a_failed_send_unmarks_the_alert_so_tomorrow_retries_it(sleeper: Sleeper
             store=store,
             email=FakeEmail(fail=True),
         )
-    assert not store.already_sent(LID, "news:1:https://example.com/a", channel="email")
+    assert not store.already_sent(LID, "news:1:example.com/a", channel="email")
 
 
 # -- errors before/around the pipeline -----------------------------------------------------------
@@ -429,3 +457,100 @@ def test_a_failed_push_still_sends_the_email_and_degrades_the_run(sleeper: Sleep
     assert outcome.status == "degraded"  # never failed: the email went out
     run_row = store.get_run(outcome.run_id)
     assert run_row is not None and "push_failed" in run_row.degraded_flags
+
+
+# -- research: summaries the Editor doesn't cover, and cost/latency bookkeeping ------------------
+
+
+def test_usage_changes_and_waiver_targets_reach_the_email_with_citations(
+    sleeper: SleeperClient, server: FixtureServer
+) -> None:
+    from ffa.data.nflverse_stats import WeeklyActual
+    from ffa.data.projections import StatLine
+    from ffa.jobs.research import ResearchSources
+    from ffa.sleeper.models import TrendingPlayer
+
+    server.overrides["players/nfl"] = {
+        **PLAYERS_JSON,
+        "3": {"player_id": "3", "full_name": "Free Target", "position": "WR", "team": "TEN"},
+    }
+    # Bench Guy ("2") has no news, but his targets + carries tripled: new information
+    actuals = [
+        WeeklyActual("2", 2026, w, "RB", StatLine(rush_att=att))
+        for w, att in [(1, 3), (2, 3), (3, 10), (4, 11)]
+    ]
+    usage_reply = tool_reply(
+        {
+            "status": "monitor",
+            "summary": "His workload jumped over the last two games.",
+            "summary_sources": ["U"],
+            "item_ids": [],
+            "item_actions": [],
+            "item_reasons": [],
+        }
+    )
+    store = StateStore()
+    agent_client = agent([usage_reply])
+    result = run_daily(
+        settings(),
+        [LID],
+        sleeper=sleeper,
+        news=FakeNews(NewsReport(items=[], sources_ok=[SLEEPER_INJURIES])),  # type: ignore[arg-type]
+        store=store,
+        email=FakeEmail(),
+        agent_client=agent_client,
+        now=NOW,
+        research=ResearchSources(
+            actuals=actuals, trending=[TrendingPlayer(player_id="3", count=4)]
+        ),
+    )
+    assert result.research is not None
+    assert (result.research.researchers, result.research.calls) == (3, 1)  # 1, 2, and target 3
+    email = result.sent
+    assert email is not None
+    [outcome] = result.outcomes
+    calls = store.agent_calls_for_run(outcome.run_id)
+    assert [(c["agent"], c["label"]) for c in calls] == [("researcher", "researcher:2")]
+    assert calls[0]["tokens"] == 150 and calls[0]["latency_ms"] >= 0
+    run = store.get_run(outcome.run_id)
+    assert run is not None and run.tokens == 150  # research is billed to the league's run
+
+
+def test_a_research_summary_is_not_emailed_twice(
+    sleeper: SleeperClient, server: FixtureServer
+) -> None:
+    from ffa.data.nflverse_stats import WeeklyActual
+    from ffa.data.projections import StatLine
+    from ffa.jobs.research import ResearchSources
+
+    actuals = [
+        WeeklyActual("2", 2026, w, "RB", StatLine(rush_att=att))
+        for w, att in [(1, 3), (2, 3), (3, 10), (4, 11)]
+    ]
+    usage_reply = {
+        "status": "monitor",
+        "summary": "His workload jumped over the last two games.",
+        "summary_sources": ["U"],
+        "item_ids": [],
+        "item_actions": [],
+        "item_reasons": [],
+    }
+    store = StateStore()
+    emails = []
+    for _ in range(2):
+        email = FakeEmail()
+        run_daily(
+            settings(),
+            [LID],
+            sleeper=sleeper,
+            news=FakeNews(NewsReport(items=[], sources_ok=[SLEEPER_INJURIES])),  # type: ignore[arg-type]
+            store=store,
+            email=email,
+            agent_client=agent([tool_reply(usage_reply)]),
+            now=NOW,
+            research=ResearchSources(actuals=actuals),
+        )
+        emails.append(email)
+    assert emails[0].sent is not None and "Research: Bench Guy — monitor" in emails[0].sent.text
+    assert "His workload jumped" in emails[0].sent.text
+    assert emails[1].sent is not None and "Research: Bench Guy" not in emails[1].sent.text

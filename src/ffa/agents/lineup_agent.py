@@ -213,6 +213,7 @@ def recommend_lineup(
         output_model=LineupAgentAnswer,
         max_tokens=2048,
         extra_check=check,
+        label=AGENT_NAME,
     )
     if answer.verdict == NO_CHANGE:
         return _no_change(report, agent_called=True)

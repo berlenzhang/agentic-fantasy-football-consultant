@@ -40,6 +40,7 @@ from ffa.data.projections import ProjectedStatLine
 from ffa.data.schedule import Game
 from ffa.http import HttpError
 from ffa.jobs.daily import DailyError
+from ffa.logs import log_context
 from ffa.push.provider import PushError, PushMessage, PushProvider
 from ffa.sim.standings import race_changes, standings
 from ffa.sim.tendencies import tendencies
@@ -318,9 +319,20 @@ def run_transaction_watch(
     for lid in league_ids:
         run_id = store.start_run(lid, run_key)
         try:
-            outcome = _watch_league(
-                lid, run_id, settings, sleeper, store, user.user_id, players, ros, games, week, now
-            )
+            with log_context(league_id=lid, run_id=run_id):
+                outcome = _watch_league(
+                    lid,
+                    run_id,
+                    settings,
+                    sleeper,
+                    store,
+                    user.user_id,
+                    players,
+                    ros,
+                    games,
+                    week,
+                    now,
+                )
         except HttpError as exc:
             store.finish_run(run_id, status="failed", degraded_flags=[f"sleeper:{exc}"])
             outcomes.append(WatchOutcome(lid, run_id, "failed", [], reason=str(exc)))

@@ -19,7 +19,11 @@ wrapper has never exercised against the live API.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -114,11 +118,18 @@ class Usage:
 
 @dataclass(frozen=True)
 class CallRecord:
-    """One successful ``structured()`` call, kept for per-run reporting."""
+    """One ``structured()`` request that reached the API, kept for per-run reporting."""
 
     model: str
     usage: Usage
     cost_usd: float
+    latency_s: float = 0.0
+    label: str = ""  # who asked, e.g. "researcher:4046", for the per-call log
+
+
+# Characters per token when estimating a prompt's size before sending it: deliberately low (real
+# English runs nearer 4), so the estimate errs high and a reservation errs safe.
+_CHARS_PER_TOKEN = 3
 
 
 class AgentClient:
@@ -136,6 +147,8 @@ class AgentClient:
         self._client = client
         self.daily_cap_usd = daily_cap_usd
         self._spent_usd = already_spent_usd
+        self._reserved_usd = 0.0  # worst-case cost of requests in flight
+        self._lock = threading.Lock()
         self.calls: list[CallRecord] = []
 
     @classmethod
@@ -162,6 +175,61 @@ class AgentClient:
     def run_tokens(self) -> int:
         return sum(c.usage.total_tokens for c in self.calls)
 
+    async def astructured(
+        self,
+        *,
+        model: str,
+        system: str,
+        user: str,
+        output_model: type[M],
+        max_tokens: int = 4096,
+        extra_check: Callable[[M], None] | None = None,
+        label: str = "",
+    ) -> M:
+        """:meth:`structured`, on a worker thread, for concurrent callers (the research
+        fan-out). The cost cap holds across concurrent calls: see :meth:`_reserve`."""
+
+        def call() -> M:
+            return self.structured(
+                model=model,
+                system=system,
+                user=user,
+                output_model=output_model,
+                max_tokens=max_tokens,
+                extra_check=extra_check,
+                label=label,
+            )
+
+        return await asyncio.to_thread(call)
+
+    def calls_for(self, label: str) -> list[CallRecord]:
+        """This client's calls made under ``label`` (safe while others are still running)."""
+        with self._lock:
+            return [c for c in self.calls if c.label == label]
+
+    def _reserve(self, estimate_usd: float) -> None:
+        """Claim ``estimate_usd`` of today's budget for one request, or raise.
+
+        Alone, a request may start whenever spend is under the cap (the original rule, so a
+        sequential run behaves exactly as before). With others in flight, it may start only if
+        spend plus every in-flight worst case plus its own stays within the cap — otherwise
+        concurrent requests could each see room under the cap and overshoot it together.
+        """
+        with self._lock:
+            if self._spent_usd >= self.daily_cap_usd or (
+                self._reserved_usd > 0
+                and self._spent_usd + self._reserved_usd + estimate_usd > self.daily_cap_usd
+            ):
+                raise CostCapExceeded(self._spent_usd, self.daily_cap_usd)
+            self._reserved_usd += estimate_usd
+
+    def _settle(self, estimate_usd: float, record: CallRecord | None) -> None:
+        with self._lock:
+            self._reserved_usd = max(0.0, self._reserved_usd - estimate_usd)
+            if record is not None:
+                self._spent_usd += record.cost_usd
+                self.calls.append(record)
+
     def structured(
         self,
         *,
@@ -171,6 +239,7 @@ class AgentClient:
         output_model: type[M],
         max_tokens: int = 4096,
         extra_check: Callable[[M], None] | None = None,
+        label: str = "",
     ) -> M:
         """One request, forced through a single tool call shaped like ``output_model``.
 
@@ -181,14 +250,18 @@ class AgentClient:
         pricing = MODEL_PRICING.get(model)
         if pricing is None:
             raise AgentError(f"no pricing configured for model {model!r} (see MODEL_PRICING)")
-        if self._spent_usd >= self.daily_cap_usd:
-            raise CostCapExceeded(self._spent_usd, self.daily_cap_usd)
 
         tool = _respond_tool(output_model)
         messages: list[dict[str, Any]] = [{"role": "user", "content": user}]
         last_error = "no attempt made"
 
         for attempt in range(1, MAX_ATTEMPTS + 1):
+            prompt_chars = (
+                len(system) + len(json.dumps(tool)) + len(json.dumps(messages, default=str))
+            )
+            estimate = pricing.cost(Usage(prompt_chars // _CHARS_PER_TOKEN, max_tokens))
+            self._reserve(estimate)
+            started = time.perf_counter()
             try:
                 response = self._client.messages.create(
                     model=model,
@@ -201,12 +274,17 @@ class AgentClient:
                     messages=messages,
                 )
             except anthropic.APIError as exc:
+                self._settle(estimate, None)
                 raise AgentError(f"{model} request failed: {exc}") from exc
+            except BaseException:
+                self._settle(estimate, None)
+                raise
 
             usage = Usage.from_response(response.usage)
-            cost = pricing.cost(usage)
-            self._spent_usd += cost
-            self.calls.append(CallRecord(model, usage, cost))
+            self._settle(
+                estimate,
+                CallRecord(model, usage, pricing.cost(usage), time.perf_counter() - started, label),
+            )
 
             if response.stop_reason == "refusal":
                 raise AgentError(f"{model} refused the request")

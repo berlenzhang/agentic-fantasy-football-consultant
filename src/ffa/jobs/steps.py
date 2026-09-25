@@ -10,9 +10,11 @@ projection file you imported, the simulation).
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from typing import Protocol
+
+import numpy as np
 
 from ffa.agents.auditor_agent import AGENT_NAME as AUDITOR_AGENT
 from ffa.agents.auditor_agent import fallback_report, write_report
@@ -22,10 +24,11 @@ from ffa.agents.bye_agent import ByeIssue, Stage, fallback_plans, plan_fixes, su
 from ffa.agents.evidence import Evidence, players_concerned
 from ffa.agents.lineup_agent import AGENT_NAME as LINEUP_AGENT
 from ffa.agents.lineup_agent import recommend_lineup
+from ffa.agents.skeptic import Confidence, SkepticFinding, adjust_confidence
 from ffa.agents.trade_agent import AGENT_NAME as TRADE_AGENT
 from ffa.agents.trade_agent import fallback_picks, pick_trades
 from ffa.agents.waiver_agent import AGENT_NAME as WAIVER_AGENT
-from ffa.agents.waiver_agent import WaiverAdvice, advise_waivers, fallback_advice
+from ffa.agents.waiver_agent import RankedOption, WaiverAdvice, advise_waivers, fallback_advice
 from ffa.data.fantasycalc import ATTRIBUTION as TRADE_VALUE_CREDIT
 from ffa.data.fantasycalc import SITE_URL as FANTASYCALC_URL
 from ffa.data.fantasycalc import TradeValue, ValueFormat, value_format
@@ -44,7 +47,13 @@ from ffa.data.schedule import (
 from ffa.data.weather import ATTRIBUTION, GameWeather
 from ffa.email.content import DigestItem
 from ffa.http import HttpError
+from ffa.jobs.close_calls import CloseCallResult, ForecasterConfig, run_close_calls
 from ffa.jobs.daily import LeagueContext, LeagueExtras
+from ffa.jobs.dedupe import lineup_push_key
+from ffa.jobs.negotiation import NegotiationConfig, simulate_acceptance
+from ffa.jobs.skeptic_step import Flag, SkepticConfig, flag, lineup_review, waiver_review
+from ffa.jobs.skeptic_step import record as record_skeptic
+from ffa.preferences import RISK_SHIFT, Preferences
 from ffa.sim.audit import AuditContext, audit
 from ffa.sim.byes import (
     LAST_WEEK,
@@ -57,6 +66,7 @@ from ffa.sim.byes import (
     team_weeks,
     week_win_probabilities,
 )
+from ffa.sim.negotiation import persona
 from ffa.sim.scout import (
     Bucket,
     ScoutConfig,
@@ -66,12 +76,15 @@ from ffa.sim.scout import (
     residuals_by_player,
     scout_matchup,
     unavailable_players,
+    with_risk_shift,
 )
+from ffa.sim.standings import standings
 from ffa.sim.trades import generate_proposals, resolve_untouchables, team_profiles
 from ffa.sim.waivers import (
     STREAM_POSITIONS,
     ClaimOption,
     UsageChange,
+    WaiverState,
     WeekModel,
     bid_tiers,
     build_options,
@@ -184,6 +197,8 @@ class WaiverInputs:
     store: StateStore
     now: datetime
     n: int = 10_000
+    skeptic: SkepticConfig | None = None  # None: SKEPTIC_ENABLED is off
+    preferences: Preferences = field(default_factory=Preferences)
 
 
 def waiver_step(ctx: LeagueContext, inputs: WaiverInputs) -> LeagueExtras:
@@ -191,7 +206,7 @@ def waiver_step(ctx: LeagueContext, inputs: WaiverInputs) -> LeagueExtras:
     simulation and ranked by the Waiver agent (or by code if it can't run)."""
     league, roster, players = ctx.league, ctx.roster, ctx.players
     state = waiver_state(league, roster, inputs.run_time(ctx.league_id))
-    tiers = bid_tiers(state)
+    tiers = bid_tiers(state, risk=inputs.preferences.for_league(ctx.league_id).risk_tolerance)
     notes = [state.describe()]
     if not inputs.ros and not inputs.weekly:
         notes.append(
@@ -306,7 +321,49 @@ def waiver_step(ctx: LeagueContext, inputs: WaiverInputs) -> LeagueExtras:
         ],
         sources=sorted({s for r in advice.ranked for s in r.sources}),
     )
-    return _waiver_items(advice, players, notes)
+    flags: dict[int, Flag] = {}
+    if inputs.skeptic is not None:
+        advice, flags = _skeptic_waivers(ctx, inputs.skeptic, advice, state, notes)
+    return _waiver_items(advice, players, notes, flags)
+
+
+def _shown(advice: WaiverAdvice) -> list[RankedOption]:
+    """The options the digest shows: every stream, and the top claims; never a pass."""
+    shown, claims = [], 0
+    for ranked in advice.ranked:
+        if ranked.tier.name == "pass":
+            continue
+        if ranked.option.kind == "claim":
+            if claims >= MAX_CLAIMS_SHOWN:
+                continue
+            claims += 1
+        shown.append(ranked)
+    return shown
+
+
+def _skeptic_waivers(
+    ctx: LeagueContext,
+    config: SkepticConfig,
+    advice: WaiverAdvice,
+    state: WaiverState,
+    notes: list[str],
+) -> tuple[WaiverAdvice, dict[int, Flag]]:
+    """Review what the digest will show; lower the confidence of what the Skeptic flags."""
+    findings, subjects, failed = waiver_review(ctx, config, _shown(advice), state)
+    notes.extend(failed)
+    ranked, flags = [], {}
+    for r in advice.ranked:
+        oid = r.option.option_id
+        finding = findings.get(oid)
+        if finding is None:
+            ranked.append(r)
+            continue
+        after = adjust_confidence(r.confidence, finding)
+        record_skeptic(config, ctx, subjects[oid], finding, r.confidence, after)
+        if flagged := flag(finding, r.confidence, after):
+            flags[oid] = flagged
+        ranked.append(replace(r, confidence=after))
+    return replace(advice, ranked=ranked), flags
 
 
 class _WeekSource(Protocol):
@@ -381,7 +438,10 @@ def _option_payload(option: ClaimOption) -> dict[str, object]:
 
 
 def _waiver_items(
-    advice: WaiverAdvice, players: Mapping[str, Player], notes: list[str]
+    advice: WaiverAdvice,
+    players: Mapping[str, Player],
+    notes: list[str],
+    flags: Mapping[int, Flag] | None = None,
 ) -> LeagueExtras:
     claims: list[DigestItem] = []
     streams: list[DigestItem] = []
@@ -403,13 +463,18 @@ def _waiver_items(
         if option.win_before is not None and option.win_after is not None:
             numbers.append(f"win probability {option.win_before:.0%} → {option.win_after:.0%}")
         detail = ranked.rationale + (f" ({'; '.join(numbers)}.)" if numbers else "")
-        sources = (*ranked.sources, SIMULATION_SOURCE)
+        sources: tuple[str, ...] = (*ranked.sources, SIMULATION_SOURCE)
+        flagged = (flags or {}).get(option.option_id)
+        caveat = flagged.caveat if flagged else None
+        if flagged:
+            sources = tuple(dict.fromkeys((*sources, *flagged.sources)))
         if option.kind == "stream":
             streams.append(
                 DigestItem(
                     headline=f"Stream {position}: {who}{drop} — {ranked.tier.label}",
                     detail=detail,
                     sources=sources,
+                    caveat=caveat,
                 )
             )
         elif len(claims) < MAX_CLAIMS_SHOWN:
@@ -418,6 +483,7 @@ def _waiver_items(
                     headline=f"#{len(claims) + 1} Claim {who}{drop} — {ranked.tier.label}",
                     detail=detail,
                     sources=sources,
+                    caveat=caveat,
                 )
             )
     if passed:
@@ -756,6 +822,11 @@ def audit_step(ctx: LeagueContext, inputs: AuditInputs) -> LeagueExtras:
 # -- Thursday: trade ideas ------------------------------------------------------------------------
 
 
+ANALYST_POOL = 10  # proposals the Trade Analyst chooses among
+TRADE_SIM_POOL = 40  # ...and the deeper pool a simulated manager's counters come from
+TRADE_SIM_SOURCE = "simulation: trade negotiation (AI stand-ins; prototype)"
+
+
 @dataclass(frozen=True)
 class TradeInputs:
     """What the trade step needs beyond one league's context, gathered once per run."""
@@ -774,6 +845,8 @@ class TradeInputs:
     model: str
     store: StateStore
     n: int = 4_000
+    negotiation: NegotiationConfig | None = None  # None: TRADE_SIM_ENABLED is off
+    preferences: Preferences = field(default_factory=Preferences)
 
 
 def trade_step(ctx: LeagueContext, inputs: TradeInputs) -> LeagueExtras:
@@ -784,7 +857,8 @@ def trade_step(ctx: LeagueContext, inputs: TradeInputs) -> LeagueExtras:
     deadline = league.settings.trade_deadline
     if deadline is not None and deadline <= LAST_WEEK and week > deadline:
         return LeagueExtras(notes=(f"The trade deadline (week {deadline}) has passed.",))
-    untouchable, unresolved = resolve_untouchables(inputs.untouchable, players)
+    raw = inputs.preferences.for_league(ctx.league_id).untouchables_with(inputs.untouchable)
+    untouchable, unresolved = resolve_untouchables(raw, players)
     notes: list[str] = []
     if unresolved:
         notes.append(
@@ -814,8 +888,15 @@ def trade_step(ctx: LeagueContext, inputs: TradeInputs) -> LeagueExtras:
             week_model_, note = _week_model(ctx, inputs, weekly_points, pool)
             if note:
                 notes.append(note)
+        # the simulator's counters come from a deeper pool than the Analyst's ten
         proposals = generate_proposals(
-            me, profiles, season=season, values=values, untouchable=untouchable, week=week_model_
+            me,
+            profiles,
+            season=season,
+            values=values,
+            untouchable=untouchable,
+            week=week_model_,
+            limit=TRADE_SIM_POOL if inputs.negotiation else ANALYST_POOL,
         )
     except ValueError as exc:  # a roster slot the optimizer doesn't know (IDP, say)
         notes.append(f"Trade ideas couldn't be built: {exc}")
@@ -848,6 +929,7 @@ def trade_step(ctx: LeagueContext, inputs: TradeInputs) -> LeagueExtras:
         notes.append("No fair trade this week would add projected points to your lineup.")
         return LeagueExtras(notes=tuple(notes))
 
+    offer_pool, proposals = proposals, proposals[:ANALYST_POOL]
     try:
         advice = pick_trades(inputs.agent_client, inputs.model, proposals, me, profiles, players)
     except AgentError as exc:
@@ -876,10 +958,34 @@ def trade_step(ctx: LeagueContext, inputs: TradeInputs) -> LeagueExtras:
         ],
         sources=[FANTASYCALC_URL],
     )
+    odds: dict[int, str] = {}
+    if inputs.negotiation is not None:
+        by_roster = {st.roster_id: st for st in standings(ctx.rosters, names)}
+        worth = {pid: v.value for pid, v in values.items()}
+        personas = {
+            prof.roster_id: persona(
+                prof, by_roster.get(prof.roster_id), len(ctx.rosters), players, worth
+            )
+            for prof in profiles.values()
+            if prof.roster_id != roster.roster_id
+        }
+        tallies = simulate_acceptance(
+            inputs.negotiation,
+            [pick.proposal for pick in advice.picks],
+            offer_pool,
+            personas,
+            players,
+            ctx.team_name,
+            league_id=ctx.league_id,
+            run_id=ctx.run_id,
+        )
+        by_id = {p.proposal_id: p for p in offer_pool}
+        odds = {pid: t.phrase(by_id, players) for pid, t in tallies.items()}
     ros_label = "rest-of-season projections: " + ", ".join(inputs.ros_files)
     items = []
     for pick in advice.picks:
         p = pick.proposal
+        sim = odds.get(p.proposal_id)
         numbers = [
             f"{TRADE_VALUE_CREDIT}: you send {p.give_value}, you get {p.get_value} "
             f"({p.fairness:.0%} even)",
@@ -893,8 +999,9 @@ def trade_step(ctx: LeagueContext, inputs: TradeInputs) -> LeagueExtras:
                 headline=f"Trade idea #{pick.rank}: send {_names(players, p.give)} to "
                 f"{p.partner_name} for {_names(players, p.get)}",
                 detail=f"{pick.rationale} ({'; '.join(numbers)}.) "
-                f"Message draft: \u201c{pick.message}\u201d",
-                sources=(FANTASYCALC_URL, ros_label, SIMULATION_SOURCE),
+                f"Message draft: \u201c{pick.message}\u201d" + (f" {sim}" if sim else ""),
+                sources=(FANTASYCALC_URL, ros_label, SIMULATION_SOURCE)
+                + ((TRADE_SIM_SOURCE,) if sim else ()),
             )
         )
     protected = sorted(untouchable & set(roster.players))
@@ -1004,16 +1111,27 @@ class LineupInputs:
     config: ScoutConfig
     now: datetime
     n: int = 10_000
+    skeptic: SkepticConfig | None = None  # None: SKEPTIC_ENABLED is off
+    forecasters: ForecasterConfig | None = None  # None: FORECASTERS_ENABLED is off
+    actuals: Sequence[WeeklyActual] = ()  # this season's nflverse stats, for the forecasters
+    seed: int | None = None  # fixes the Scout's draws (the backtest scores lineups on one set)
+    preferences: Preferences = field(default_factory=Preferences)
 
 
-def lineup_step(ctx: LeagueContext, inputs: LineupInputs) -> LeagueExtras:
-    """Scout the matchup, let the Lineup agent choose, gate it, and say what to do."""
+@dataclass(frozen=True)
+class ScoutedWeek:
+    """The Scout's view of one league's week, and the facts the validator checks against."""
+
+    report: ScoutReport
+    points: Mapping[str, float]
+    facts: RosterFacts
+    notes: tuple[str, ...]
+
+
+def scout_week(ctx: LeagueContext, inputs: LineupInputs) -> ScoutedWeek:
+    """Score projections, work out byes/locks/unavailability, and scout the matchup (all code).
+    Raises ``ScoutError`` (or ``HttpError`` fetching matchups)."""
     week = inputs.week
-    if not inputs.projections:
-        return LeagueExtras(
-            notes=(f"No projections imported for week {week}, so the lineup wasn't checked.",),
-            degraded_flags=("projections_missing",),
-        )
     league, players, roster = ctx.league, ctx.players, ctx.roster
     points = projected_points(inputs.projections, league.scoring_settings, players)
     buckets = inputs.buckets(ctx.league_id)
@@ -1024,7 +1142,14 @@ def lineup_step(ctx: LeagueContext, inputs: LineupInputs) -> LeagueExtras:
             "No spread estimates stored for this league (run `ffa compute-variance`): win "
             "probabilities treat every projection as exact."
         )
-
+    risk = inputs.preferences.for_league(ctx.league_id).risk_tolerance
+    config = with_risk_shift(inputs.config, RISK_SHIFT[risk])
+    if risk != "balanced":
+        notes.append(
+            f"Risk tolerance: {risk} (your preferences): floor lineups above a "
+            f"{config.favorite_threshold:.0%} win probability, ceiling below "
+            f"{config.underdog_threshold:.0%}."
+        )
     byes = bye_teams(inputs.games, week)
     started = started_teams(inputs.games, week, inputs.now)
     rostered = [p for r in ctx.rosters for p in r.players]
@@ -1035,49 +1160,63 @@ def lineup_step(ctx: LeagueContext, inputs: LineupInputs) -> LeagueExtras:
     evidence = [Evidence.from_news(c) for c in ctx.classified if c.action != "ignore"]
     evidence += inputs.weather
     teams = {p: _team(players, p) for p in roster.players}
+    report = scout_matchup(
+        league=league,
+        week=week,
+        matchups=inputs.matchups(ctx.league_id),
+        my_roster_id=roster.roster_id,
+        players=players,
+        points=points,
+        residuals=residuals,
+        unavailable=unavailable,
+        cover=players_concerned(evidence, roster.players, teams),
+        locked=locked,
+        config=config,
+        n=inputs.n,
+        rng=np.random.default_rng(inputs.seed) if inputs.seed is not None else None,
+    )
+    facts = RosterFacts.from_sleeper(
+        league, roster, ctx.rosters, players, bye_teams=byes, locked=locked
+    )
+    return ScoutedWeek(report, points, facts, tuple(notes))
 
-    try:
-        report = scout_matchup(
-            league=league,
-            week=week,
-            matchups=inputs.matchups(ctx.league_id),
-            my_roster_id=roster.roster_id,
-            players=players,
-            points=points,
-            residuals=residuals,
-            unavailable=unavailable,
-            cover=players_concerned(evidence, roster.players, teams),
-            locked=locked,
-            config=inputs.config,
-            n=inputs.n,
-        )
-        facts = RosterFacts.from_sleeper(
-            league, roster, ctx.rosters, players, bye_teams=byes, locked=locked
-        )
-        approved = approve_lineup(
-            facts,
-            week=week,
-            points=points,
-            recommend=lambda feedback: recommend_lineup(
-                inputs.agent_client,
-                inputs.model,
-                report,
-                league,
-                players,
-                news=ctx.classified,
-                weather=inputs.weather,
-                feedback=feedback,
-            ),
-            store=inputs.store,
-            run_id=ctx.run_id,
-        )
-    except (ScoutError, HttpError, FallbackInvalid) as exc:
-        log.warning("%s: lineup step failed: %s", ctx.league_id, exc)
-        return LeagueExtras(
-            notes=(*notes, f"The lineup couldn't be checked: {exc}"),
-            degraded_flags=("lineup_unavailable",),
-        )
 
+@dataclass(frozen=True)
+class LineupDecision:
+    """Everything the lineup pipeline decided for one league's week: the Scout's report, the
+    approved lineup, the Skeptic's finding, and the close-call forecasts."""
+
+    scouted: ScoutedWeek
+    approved: ApprovedLineup
+    skeptic: SkepticFinding | None
+    skeptic_flag: Flag | None
+    close_calls: tuple[CloseCallResult, ...]
+    notes: tuple[str, ...]
+
+
+def decide_lineup(ctx: LeagueContext, inputs: LineupInputs) -> LineupDecision:
+    """The whole lineup pipeline — Scout, Lineup agent, validator, Skeptic, forecasters — as
+    data, shared by :func:`lineup_step` and the backtest (``backtest/replay.py``). Raises
+    ``ScoutError``, ``HttpError``, or ``FallbackInvalid``."""
+    scouted = scout_week(ctx, inputs)
+    report, points = scouted.report, scouted.points
+    approved = approve_lineup(
+        scouted.facts,
+        week=inputs.week,
+        points=points,
+        recommend=lambda feedback: recommend_lineup(
+            inputs.agent_client,
+            inputs.model,
+            report,
+            ctx.league,
+            ctx.players,
+            news=ctx.classified,
+            weather=inputs.weather,
+            feedback=feedback,
+        ),
+        store=inputs.store,
+        run_id=ctx.run_id,
+    )
     if approved.recommendation is not None:
         inputs.store.save_recommendation(
             league_id=ctx.league_id,
@@ -1086,15 +1225,85 @@ def lineup_step(ctx: LeagueContext, inputs: LineupInputs) -> LeagueExtras:
             payload=approved.recommendation.model_dump(mode="json"),
             sources=[e.url for e in approved.recommendation.evidence],
         )
-    extras = lineup_items(ctx, approved, report, inputs.projection_files)
+    notes = list(scouted.notes)
+    finding, lineup_flag = None, None
+    if inputs.skeptic is not None:
+        approved, finding, lineup_flag = _skeptic_lineup(ctx, inputs, approved, points, notes)
+    close_calls: list[CloseCallResult] = []
+    if inputs.forecasters is not None and report.close_calls:
+        close_calls = run_close_calls(
+            ctx,
+            inputs.forecasters,
+            report,
+            week=inputs.week,
+            games=inputs.games,
+            actuals=inputs.actuals,
+            weather=inputs.weather,
+        )
+    return LineupDecision(scouted, approved, finding, lineup_flag, tuple(close_calls), tuple(notes))
+
+
+def lineup_step(ctx: LeagueContext, inputs: LineupInputs) -> LeagueExtras:
+    """Scout the matchup, let the Lineup agent choose, gate it, and say what to do."""
+    if not inputs.projections:
+        return LeagueExtras(
+            notes=(
+                f"No projections imported for week {inputs.week}, so the lineup wasn't checked.",
+            ),
+            degraded_flags=("projections_missing",),
+        )
+    try:
+        decision = decide_lineup(ctx, inputs)
+    except (ScoutError, HttpError, FallbackInvalid) as exc:
+        log.warning("%s: lineup step failed: %s", ctx.league_id, exc)
+        return LeagueExtras(
+            notes=(f"The lineup couldn't be checked: {exc}",),
+            degraded_flags=("lineup_unavailable",),
+        )
+    approved = decision.approved
+    extras = lineup_items(
+        ctx, approved, decision.scouted.report, inputs.projection_files, decision.skeptic_flag
+    )
     return LeagueExtras(
         action_needed=extras.action_needed,
-        fyi=extras.fyi,
-        notes=(*notes, *extras.notes),
+        fyi=(*extras.fyi, *(c.item for c in decision.close_calls)),
+        notes=(*decision.notes, *extras.notes),
         push_lines=extras.push_lines,
+        push_keys=extras.push_keys,
         urgent=extras.urgent,
         degraded_flags=("lineup_fallback",) if approved.source == "fallback" else (),
     )
+
+
+def _skeptic_lineup(
+    ctx: LeagueContext,
+    inputs: LineupInputs,
+    approved: ApprovedLineup,
+    points: Mapping[str, float],
+    notes: list[str],
+) -> tuple[ApprovedLineup, SkepticFinding | None, Flag | None]:
+    """Let the Skeptic try to break the approved lineup; lower its confidence if flagged. A
+    fallback lineup has no agent confidence, so it's reviewed from medium."""
+    assert inputs.skeptic is not None
+    finding, subject, failed = lineup_review(
+        ctx,
+        inputs.skeptic,
+        approved,
+        points=points,
+        games=inputs.games,
+        week=inputs.week,
+        weather=inputs.weather,
+    )
+    notes.extend(failed)
+    if finding is None:
+        return approved, None, None
+    rec = approved.recommendation
+    before: Confidence = rec.confidence if rec else "medium"
+    after = adjust_confidence(before, finding)
+    record_skeptic(inputs.skeptic, ctx, subject, finding, before, after)
+    if rec is not None and after != before:
+        approved = replace(approved, recommendation=rec.model_copy(update={"confidence": after}))
+    return approved, finding, flag(finding, before, after)
 
 
 def lineup_items(
@@ -1102,6 +1311,7 @@ def lineup_items(
     approved: ApprovedLineup,
     report: ScoutReport,
     projection_files: Sequence[str],
+    skeptic: Flag | None = None,
 ) -> LeagueExtras:
     """The approved lineup as a digest item and a push line: what to change, or that nothing
     needs to."""
@@ -1116,6 +1326,9 @@ def lineup_items(
     sources += [f"projections: {name}" for name in projection_files]
     posture = f"Posture: {_POSTURE[report.posture]}."
     notes = []
+    caveat = skeptic.caveat if skeptic else None
+    if skeptic:
+        sources = list(dict.fromkeys((*sources, *skeptic.sources)))
     if approved.flagged:
         flagged = ", ".join(_name(players, p) for p in sorted(approved.flagged))
         notes.append(f"Kept in the lineup despite an Out/IR-type status (locked): {flagged}.")
@@ -1140,8 +1353,14 @@ def lineup_items(
             headline="Lineup set: no changes",
             detail=" ".join(part for part in (why, odds, posture) if part),
             sources=tuple(sources),
+            caveat=caveat,
         )
-        return LeagueExtras(fyi=(item,), notes=tuple(notes), push_lines=(f"lineup set{wp}",))
+        return LeagueExtras(
+            fyi=(item,),
+            notes=tuple(notes),
+            push_lines=(f"lineup set{wp}",),
+            push_keys=(lineup_push_key(approved.week, (), ()),),
+        )
 
     move = f"Start {', '.join(_name(players, p) for p in start) or '—'}; " + (
         f"bench {', '.join(_name(players, p) for p in bench) or '—'}"
@@ -1150,6 +1369,7 @@ def lineup_items(
         headline=move,
         detail=" ".join(part for part in (why, odds, posture) if part),
         sources=tuple(sources),
+        caveat=caveat,
     )
     wp = (
         f" (win {rec.current_win_probability:.0%} → {rec.recommended_win_probability:.0%})"
@@ -1157,5 +1377,9 @@ def lineup_items(
         else " (fallback: best by projected points)"
     )
     return LeagueExtras(
-        action_needed=(item,), notes=tuple(notes), push_lines=(f"{move}{wp}",), urgent=True
+        action_needed=(item,),
+        notes=tuple(notes),
+        push_lines=(f"{move}{wp}",),
+        push_keys=(lineup_push_key(approved.week, start, bench),),
+        urgent=True,
     )

@@ -139,7 +139,11 @@ Used by `src/ffa/data/schedule.py`. Checked on 2026-09-23.
   `/releases/download/` URL, with redirects robots-checked hop by hop.
 - **Fields used.** `season`, `week`, `game_type`, `gameday` + `gametime` (US Eastern wall-clock
   time), `away_team`/`home_team` (`LA` normalized to `LAR`), `roof` (`outdoors`, `dome`, `closed`,
-  `open`, or blank when not yet known), `stadium_id`, `stadium`.
+  `open`, or blank when not yet known), `stadium_id`, `stadium`, and the betting line
+  `spread_line` (positive: the home team is favored) and `total_line`, read only by the game-script
+  forecaster on close start/sit calls. Lines are blank (or `NA`) until nflverse has one; a game
+  without both is simply left out of that forecaster's facts. Where nflverse gets its lines is not
+  documented in the release, so the digest credits nflverse's schedule, not a sportsbook.
 - **Quirk.** A relocated "home" game can keep the home team's usual `stadium_id` (the 2026 file
   lists a Jaguars game at Tottenham Hotspur Stadium as `JAX00`), so `data/stadiums.py` looks venues up
   by name first.

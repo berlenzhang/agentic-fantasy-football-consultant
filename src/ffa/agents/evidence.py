@@ -32,7 +32,7 @@ class Evidence:
     player_id: str | None = None
     team: str | None = None
     published_at: datetime | None = None
-    note: str | None = None  # how an earlier agent read it, e.g. the News agent's reason
+    note: str | None = None  # how an earlier agent read it, e.g. the researcher's reason
 
     def __post_init__(self) -> None:
         if not self.url.strip() or not self.source.strip():
@@ -51,7 +51,7 @@ class Evidence:
             url=item.url,
             player_id=item.player_id,
             published_at=item.published_at,
-            note=f"News agent: {classified.action} — {classified.reason}",
+            note=f"Research: {classified.action} — {classified.reason}",
         )
 
     def concerns(self, player_ids: Collection[str], teams: Mapping[str, str | None]) -> bool:

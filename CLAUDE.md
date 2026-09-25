@@ -19,7 +19,7 @@ src/ffa/
   jobs/      scheduled pipelines and healthchecks
 ```
 
-Outside the package: `config/` (user-edited settings, e.g. `news_feeds.yaml`), `docs/` (what
+Outside the package: `config/` (user-edited settings: `news_feeds.yaml`, `preferences.yaml`), `docs/` (what
 was checked about external sources: `news_sources.md`), `scripts/` (manual fixture recorders),
 and `tests/`.
 
@@ -139,6 +139,12 @@ forgets which alerts were sent, so the next run re-sends them.
 - `log_rejection` / `rejections_for_run` (`output_rejections`, migration 0003) record every
   recommendation `validate/output.py` refused: one row per rejected attempt, with the payload and
   the broken rules.
+- Feedback (migration 0006): `feedback_links` (a random token per digest item: league, run,
+  section, headline) and `feedback` (one row per collected click, unique by ntfy message id).
+  `record_feedback` refuses tokens it never issued; `feedback(league_id)` counts the latest vote
+  per item and sets aside opposite votes within `SCANNER_WINDOW_SECONDS` as a link scanner's.
+- Dedupe keys are built only in `jobs/dedupe.py` (see "Alerts and dedupe"); `latest_runs_by_job`
+  groups per-slate run keys (`pregame@<kickoff>`) as one job for `ffa status`.
 
 ## News
 
@@ -294,6 +300,18 @@ under `out/` instead, so "don't send it" is a provider swap, not a different cod
   templates and providers work end to end, independent of any agent or the store.
 - `jobs/daily.py` builds the real `Digest` the Editor agent produces (see below); `send-email`
   and `advise` stay `[not implemented]` — `ffa daily` is the one wired path to a real send.
+- **Fallback delivery.** With `POSTMARK_SERVER_TOKEN` set, `cli.email_provider` returns
+  `email/fallback.py`'s `FallbackProvider([Resend, Postmark])`: the first failure is logged and the
+  next provider tried; `SendResult.failed` lists what failed first and the run is marked degraded
+  (`email_fallback`). Postmark (`email/postmark.py`, `POST /email`, sender `POSTMARK_FROM` or
+  `EMAIL_FROM`) has no idempotency key, so its client never retries (`max_attempts=1`), and the
+  digest-level dedupe below keeps a re-run from sending the same digest through it twice.
+- **Feedback links** (`jobs/feedback.py`): with `FEEDBACK_NTFY_TOPIC` set, every item gets 👍/👎
+  links, each a one-click ntfy GET publish (`<NTFY_SERVER>/<topic>/publish?m=fb:<token>:up`) — the
+  store has no server to receive clicks. Every `ffa orchestrate` run polls the topic
+  (`/json?poll=1&since=12h`; ntfy.sh keeps messages 12 hours) into the store; a failed poll only
+  warns. The topic must differ from `NTFY_TOPIC` and should be private (long random name, or a
+  token). `DigestItem.feedback_up`/`feedback_down`; token URLs never enter the digest fingerprint.
 
 ## Agents
 
@@ -316,15 +334,34 @@ answer, one repair retry on a validation failure before it raises `AgentError`.
   `StateStore.spend_since` at construction — reaches `DAILY_COST_CAP_USD`; because the cap is a
   property of the client, not any one call, hitting it mid-run makes every remaining call in that
   run fail the same way, which is what "aborts the run" means in practice.
-- `agents/news_agent.py` (`classify_news`) turns roster-matched `NewsItem`s into `act_now` /
-  `monitor` / `ignore` with a reason, using roster context (starter/bench, position, team) code
-  already computed. The citation on the result is always the input `NewsItem`'s own
-  `source`/`url` (rule 4) — never the model's echo of it. Empty input, no call: rule 3, silence
-  over invention.
+- Concurrency: `AgentClient` is thread-safe, and `astructured` runs `structured` on a worker thread
+  for asyncio callers. Each attempt **reserves** its worst case (prompt estimated at 3 characters a
+  token, plus `max_tokens` of output) before sending and settles to the real cost after. Alone, a
+  request starts whenever spend is under the cap (the original rule); with others in flight, only
+  if spend + every reservation + its own fits under the cap — so concurrent calls can't overshoot
+  together. Every `CallRecord` carries its latency and a `label` (e.g. `researcher:4046`).
+- **Research fan-out** (`jobs/research.py`, `agents/researcher.py`; replaced the one-call-per-league
+  `classify_news`): one researcher per unique player — every rostered player in every league, plus
+  up to `RESEARCH_WAIVER_TARGETS` waiver targets per league (my latest waiver advice, then Sleeper's
+  trending free agents) — run with asyncio behind a `RESEARCH_CONCURRENCY` semaphore, on
+  `NEWS_AGENT_MODEL`. Code builds each narrow brief: news items (`N0`...), a usage fact (`U`,
+  nflverse targets + carries), a matchup fact (`M`, opponent, and points allowed to the position
+  once 3 weeks of data exist), and his role in each league. The researcher classifies each item
+  (`act_now`/`monitor`/`ignore`, the `ClassifiedNews` shape in `agents/news_agent.py` that the
+  Editor and Lineup agent read), sets a status, and writes a ≤2-sentence summary citing fact ids;
+  code maps ids to URLs and rejects unknown ids, uncited statuses, and statuses that contradict the
+  items. No news and no usage change past the threshold (a matchup alone is priced in): no call,
+  "No change from projections." (rule 3). A failed or capped researcher is named in the league's
+  note (`research_incomplete`), never guessed. `run_daily` merges results per league: classified
+  news for the Editor, plus summaries the Editor doesn't cover (usage-driven changes, waiver
+  targets), deduped as `research:<player>:<content hash>`. Totals (researchers, calls, tokens,
+  cost, wall time, slowest and mean call) are logged, returned on `DailyResult.research`, and
+  printed by the CLI; each researcher's call is a row in `agent_calls` (migration 0005), billed to
+  the first league it serves.
 - `agents/editor.py` (`edit_digest`) only ever sees `act_now`/`monitor` items — code maps that
   action straight to an email section, a fixed rule kept out of the model's hands (rule 1). What
   the Editor decides is order (`rank`) and the headline/detail text, grounded only in the item
-  and the News agent's own reason.
+  and the researcher's own reason.
 - `agents/lineup_agent.py` (`recommend_lineup`) chooses among the Scout's candidates and nothing
   else: it answers with a candidate number plus that candidate's starter ids, and
   `validate/lineup.py` rejects anything that isn't exactly one candidate (an edit, an unoffered
@@ -344,6 +381,35 @@ answer, one repair retry on a validation failure before it raises `AgentError`.
   failure, or a rejected no-call pick falls back to `fallback_lineup` (best by projected points
   under the same rules, ties to current starters), which is validated too — `FallbackInvalid` if
   even that fails, rather than sending a bad lineup.
+- **Skeptic** (`agents/skeptic.py`, run by `jobs/skeptic_step.py`) reviews the approved lineup and
+  every waiver claim/stream the digest will show, after the recommending agent and the validator.
+  It sees only a code-built fact sheet (`F0`, `F1`, ...: slot, projection, injury designation,
+  game or bye per starter, the top bench players, simulated win probabilities, weather, raw news
+  headlines; for waivers the add/drop, why code surfaced the add, its values, bid and FAAB left),
+  plus a code-written statement of the recommendation — never the agent's rationale, cited
+  evidence, or the researchers' `act_now`/`monitor` labels. It answers `agree`, `concern`
+  (`minor`/`serious`), or `veto`, and a concern or veto must cite fact ids about that subject.
+  Code applies the result (`adjust_confidence`): a veto means confidence `low`, a serious concern
+  one step down, and either one becomes `DigestItem.caveat` (flagged in both email formats, with
+  the cited facts' sources added). A minor concern is recorded only. Nothing is blocked: the
+  manager decides. A lineup with no designation, bye, empty slot, weather, news, deviation, or
+  fallback is agreed by code with no call (rule 3); waivers are one batched call per league. A
+  failed review changes nothing and says so in the notes. Every review, agree included, is saved
+  as a `skeptic` recommendation with `confidence_before`/`confidence_after`. Toggle it with
+  `SKEPTIC_ENABLED` (model `SKEPTIC_MODEL`), or per run with `ffa orchestrate --no-skeptic`;
+  steps take `skeptic=None` when it's off, so a backtest can compare runs with and without it.
+- **Close-call forecasters** (`agents/forecasters.py`, run by `jobs/close_calls.py` from the lineup
+  step): for the Scout's close calls only (toss-ups first, at most 2), three forecasters answer "A"
+  (the optimizer's starters), "B" (the alternative's), or `no_edge`, citing their own facts. Each
+  is a separate, concurrent request with its own system prompt and a fact sheet built only from
+  its own data — `usage` (nflverse targets + carries, recent vs before), `matchup` (points allowed
+  to the position once `SOS_MIN_WEEKS` exist; notable weather), `game_script` (nflverse's
+  `spread_line`/`total_line`; `Game.favored_by`/`implied_points` do the arithmetic) — so none
+  sees another's facts or answer. A forecaster with no facts abstains without a call. Code's
+  `consensus`: every pick on one side is confidence high/medium/low by count (3/2/1); any split is
+  "Coin flip"; no picks is "no change from projections". Each call is an FYI item with every
+  forecaster's reason; it never changes the chosen lineup. Saved as a `forecasters`
+  recommendation. `FORECASTERS_ENABLED` (default on) / `FORECASTER_MODEL`, or `--no-forecasters`.
 
 ## Daily job
 
@@ -357,11 +423,49 @@ a failed run, never emailed, because the gate already said there is nothing safe
   needed today" is the all-clear, not a separate code path.
 - **An LLM call fails** (a bad response, the SDK giving up, or `CostCapExceeded`): the league
   still gets a section — its `HealthReport` status line is entirely deterministic — with
-  `LeagueSection.agent_note` explaining the classifier didn't run today. Never a fabricated
+  `LeagueSection.agent_note` naming the players research didn't cover. Never a fabricated
   substitute for what it would have said, and never nothing sent.
-- **Dedupe**: only news the News agent kept is checked against `alerts_sent`, keyed by player and
-  the article's own URL (`f"news:{player_id}:{url}"`) — claimed with `mark_sent` before the send
-  and rolled back with `unmark_sent` if it fails, per the store's documented contract.
+- **Dedupe**: only news research kept is checked against `alerts_sent`, under every key
+  `jobs/dedupe.news_keys` gives it (see "Alerts and dedupe") — claimed with `mark_sent` before
+  the send and rolled back with `unmark_sent` if it fails, per the store's documented contract.
+- **Multi-league**: `tests/test_multi_league.py` runs a two-league lock reminder through the
+  runner end to end (one email, per-league runs, notes, preferences, dedupe rows, feedback tokens,
+  status; a second identical run sends nothing; a league Sleeper can't serve fails alone).
+
+## Alerts and dedupe
+
+`jobs/dedupe.py` holds every rule for "the same alert", each fixing a way alerts repeated or were
+swallowed: news is keyed by canonical URL (no `utm_*`, `www.`, fragments) **and** normalized
+headline, a repeat if either was sent (re-shared and syndicated copies); status pages — the NFL
+injury report, Sleeper's injury field, one URL whose content changes — key on URL plus headline,
+so a new status is never hidden by an old one (the old player+URL key did exactly that);
+research keys on player, week, status, and the cited sources, never the model's wording; lineup
+pushes key on the week and the change (`LeagueExtras.push_keys`), so later slates don't re-push
+it; and the digest keys on a content fingerprint (`digest:<run_key>:<date>:<hash>`, channel
+`digest`): an identical digest isn't sent twice by any provider, but one that claimed a new alert
+always goes out, and the email idempotency key includes the fingerprint so a provider's
+idempotency window never swallows new content.
+
+## Preferences
+
+`config/preferences.yaml` (`PREFERENCES_FILE`, `ffa.preferences`): `defaults` plus per-league
+overrides (rule 5). `risk_tolerance` (conservative | balanced | aggressive) is applied by code:
+`sim/scout.with_risk_shift` moves both posture thresholds by `RISK_SHIFT` (conservative floors above
+55%, ceilings below 30%; aggressive 75%/50%), noted in the lineup's notes, and a conservative
+league isn't offered the top FAAB tier (`bid_tiers(risk=)`). `untouchable_players` add to
+`UNTOUCHABLE_PLAYERS` (a league's list adds to the defaults', never replaces). A missing file is the
+defaults; an invalid one fails the run (`PreferencesError`) rather than dropping a protection.
+
+## Logging and status
+
+`ffa.logs.configure_logging(settings)` is every command's logging setup: one stderr handler,
+`LOG_FORMAT=text|json` (the workflows use json), `LOG_LEVEL`, context from `log_context(...)`
+(`job`/`run_key` per plan, `league_id`/`run_id` per league in `run_daily`, the watch, leverage)
+on every record, and every configured secret replaced with `[redacted]`. It only swaps out its
+own handler. `ffa status [--json]` (`jobs/status.py`) reads only the store: the last run of each
+job per league, health (`ok`, `degraded`/`failed` with flags, `stale` when no morning job has
+succeeded in 36h, `never run`), risk tolerance, feedback counts, pending watch alerts, and today's
+spend against `DAILY_COST_CAP_USD`.
 
 ## Orchestrator
 
@@ -443,6 +547,18 @@ with a link wherever a value is shown (their terms).
 - The Trade Analyst (`agents/trade_agent.py`) picks up to 3 and writes the rationale and a message
   draft; code rejects a draft that doesn't name every player in the deal or quotes a trade value.
   Failure falls back to code's top 3 with a template message.
+- **Negotiation simulator** (prototype; `TRADE_SIM_ENABLED`, default off, or `--trade-sim`):
+  acceptance odds for each pick. `sim/negotiation.py` (code) builds each partner's persona
+  (record and standing, needs/surplus, most valuable players, `manager_tendencies` history), the
+  offer from their side (values, *their* ROS change — never mine), and up to 3 counters: my other
+  proposals to them (from a 40-deep pool instead of the Analyst's 10) that do more for them.
+  `agents/manager_agent.py` plays the partner: accept, reject, or counter with a listed id.
+  `jobs/negotiation.py` runs `TRADE_SIM_RUNS` independent negotiations per pick, concurrently:
+  round 1 the offer (a counter is a deal — every counter helps me); after a rejection, round 2
+  offers the counter best for them (`sweetened`). A failed run is left out of the counts. The
+  odds are code's count of how often an AI stand-in took the deal, **not** a calibrated
+  probability; each week's tallies and reasons are saved as `trade_sim` so they can be checked
+  against the trades that really happen.
 
 ## Roster audit
 
@@ -506,6 +622,43 @@ the ledger, standings, tendencies, and dedupe keys) and alerts on:
 - `sim/tendencies.py` recomputes per-manager metrics from the whole ledger each watch: trades and
   partners, adds/drops, claims won/lost, FAAB spent and max bid, weeks active, moves and trades per
   week, and an `activity` third (high/medium/low) within the league.
+
+## Backtest
+
+`ffa backtest` (`src/ffa/backtest/`) replays a past league-season — `--league-id`'s
+`previous_league_id`, or `--past-league-id` — and compares four lineups per week: (a) the one you
+actually played, (b) the projections-only baseline (`fallback_lineup`), (c) a single agent
+(`agents/single_agent.py`, backtest only: every fact in one request, picks a Scout candidate),
+and (d) the live pipeline itself (`jobs/steps.py`'s `decide_lineup`: research over the week's
+injury report, Lineup agent, validator, Skeptic, forecasters). `lineup_step` is a thin wrapper
+around `decide_lineup`, so the backtest can't drift from what runs live.
+
+- **Look-ahead.** `fetch.py` loads everything up front; `data.py`'s `as_of` is the only view a
+  week's deciders get (`WeekInputs` has no results in it; `outcome` is read after all four have
+  decided). Decision time: 90 minutes before the week's first Sunday kickoff; earlier games are
+  locked as actually set. Stats are weeks before only (`require_prior_weeks` raises otherwise);
+  rosters are the week's final rosters with every transaction timestamped after the decision
+  undone; Sleeper's *current* injury/depth/news fields are discarded and teams come from the
+  stats before the week or the week's injury report; spread comes from the prior season only.
+  Every filter records its guarantee in `guard.Ledger` — `guaranteed`, `assumed` (no timestamp,
+  e.g. the injury report, closing betting lines, carried-over lineups), `not_guaranteed`
+  (projection CSVs' publication time, a player's team from today's index, the models' training
+  data), or `missing` (news feeds, inactives, weather: gaps that bias *against* the agents) —
+  and the report prints all of it. Nothing searches the web. `--blind` (default) replaces player
+  names with pseudonyms in every prompt; teams and lines remain, so that's flagged too.
+- **Scoring.** Actual points are Sleeper's own for the league; unmodeled slots (DEF, K) are scored
+  as actually set in every variant. Wins are counterfactual against the opponent's real total.
+  Every lineup's win probability comes from one seeded Scout simulation per week
+  (`LineupInputs.seed`), so calibration (`sim/calibration.py`) is over comparable numbers.
+- **Report** (`report.py`, all code): points, record, win rate, Brier and a 5-bin reliability
+  table, paired weekly differences with standard errors (a difference is "real" only past 2 SE
+  over 5+ weeks), the weeks (d) left the baseline and why, close-call forecast accuracy by
+  confidence, Skeptic flags vs outcomes, the look-ahead ledger, and cost. Written to
+  `out/backtest/backtest-<league>-<season>.md` with a `.json` of every week. Agent text is
+  unblinded for the report only.
+- Its own `StateStore` (`out/backtest/*.sqlite`) and its own budget (`--budget-usd`, default $10):
+  a backtest never writes to the live state DB or counts against `DAILY_COST_CAP_USD`. The
+  `actual`/`baseline` variants make no model calls (`--variants actual,baseline`).
 
 ## Tests
 
