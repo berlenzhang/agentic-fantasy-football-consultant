@@ -20,6 +20,8 @@ Rules (each a :data:`Rule` code on a :class:`Violation`):
   flag list.
 * ``duplicate``: a player fills two slots, or is listed to add twice.
 * ``malformed``: the lineup's slots aren't the league's starting slots, in order.
+* ``untouchable``: a trade would send away a player on UNTOUCHABLE_PLAYERS
+  (:func:`validate_trade`, which also checks both rosters, locks, and duplicates).
 
 :func:`approve_lineup` is how a lineup recommendation reaches the Editor: validate; on a
 rejection, log it in the store and give the agent one retry with the rejection message; if that
@@ -53,6 +55,7 @@ Rule = Literal[
     "inactive_without_flag",
     "duplicate",
     "malformed",
+    "untouchable",
 ]
 
 
@@ -269,6 +272,37 @@ def validate_claim(add: str, drop: str | None, facts: RosterFacts) -> list[Viola
             violations.append(
                 Violation("locked", f"{drop}'s game has started: he can't be dropped yet", drop)
             )
+    return violations
+
+
+def validate_trade(
+    give: Sequence[str],
+    get: Sequence[str],
+    partner: Roster,
+    facts: RosterFacts,
+    untouchable: Collection[str],
+) -> list[Violation]:
+    """A trade proposal: I send ``give`` (mine, never an untouchable), I get ``get`` (theirs);
+    nobody locked, nobody twice, and something on both sides."""
+    violations: list[Violation] = []
+    if not give or not get:
+        violations.append(Violation("malformed", "a trade needs a player on each side"))
+    both = [*give, *get]
+    for pid in sorted({p for p in both if both.count(p) > 1}):
+        violations.append(Violation("duplicate", f"{pid} appears more than once", pid))
+    for pid in give:
+        if pid in untouchable:
+            violations.append(Violation("untouchable", f"{pid} is on your untouchable list", pid))
+        if pid not in facts.roster.players:
+            violations.append(Violation("not_on_roster", f"{pid} is not on your roster", pid))
+    for pid in get:
+        if pid not in partner.players:
+            violations.append(
+                Violation("not_on_roster", f"{pid} is not on roster {partner.roster_id}", pid)
+            )
+    for pid in both:
+        if pid in facts.locked:
+            violations.append(Violation("locked", f"{pid}'s game has started", pid))
     return violations
 
 

@@ -16,6 +16,7 @@ import typer
 from ffa.agents.base import AgentClient
 from ffa.config import Settings, get_settings
 from ffa.data.csv_projections import import_projections_dir, import_projections_file
+from ffa.data.fantasycalc import FantasyCalcClient
 from ffa.data.feeds_config import ConfigError
 from ffa.data.matching import MIN_CONFIDENCE, Matcher
 from ffa.data.news import SourceError
@@ -130,6 +131,11 @@ def schedule_source(*, refresh: bool = False) -> NflverseScheduleSource:
 def weather_client() -> OpenMeteoClient:
     """The live Open-Meteo client. A seam so tests can swap in a fixture-backed one."""
     return OpenMeteoClient.from_settings(get_settings())
+
+
+def fantasycalc_client() -> FantasyCalcClient:
+    """The live FantasyCalc client. A seam so tests can swap in a fixture-backed one."""
+    return FantasyCalcClient.from_settings(get_settings())
 
 
 def push_provider(*, dry_run: bool, out_dir: Path = DEFAULT_OUT_DIR) -> PushProvider | None:
@@ -900,6 +906,7 @@ def _run_plan(
     if "push" in plan.steps and push is None:
         typer.echo("warning: NTFY_TOPIC is not set; no push will be sent", err=True)
     weather = weather_client() if "weather" in plan.steps else None
+    values = fantasycalc_client() if "trades" in plan.steps else None
     # The pre-kickoff run re-pulls Sleeper's player file (normally once a day) so a player
     # ruled out this morning reads as Out, not as yesterday's status.
     fresh = "inactives" in plan.steps
@@ -913,7 +920,8 @@ def _run_plan(
                 agent_client=agent,
                 push=push,
                 weather=weather,
-                stats=_fetch_stats if "waivers" in plan.steps else None,
+                stats=_fetch_stats if plan.steps & {"waivers", "audit"} else None,
+                trade_values=values.values if values is not None else None,
             )
             return execute(plan, settings, leagues, services, games, now)
     finally:
@@ -922,6 +930,8 @@ def _run_plan(
             push.close()
         if weather is not None:
             weather.close()
+        if values is not None:
+            values.close()
 
 
 def _fetch_stats(players: dict[str, Player], season: int) -> list[WeeklyActual]:

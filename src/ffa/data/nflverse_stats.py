@@ -42,7 +42,12 @@ from ffa.http import HttpClient
 log = logging.getLogger(__name__)
 unmatched_log = logging.getLogger("ffa.nflverse_stats.unmatched")
 
-RELEASE_URL = "https://api.github.com/repos/nflverse/nflverse-data/releases/tags/player_stats"
+# nflverse moved weekly player stats from the `player_stats` release (`player_stats_<season>.csv`,
+# which stopped before 2025) to `stats_player` (`stats_player_week_<season>.csv`), renaming
+# `recent_team` to `team` and `interceptions` to `passing_interceptions`, and adding
+# `opponent_team`. Confirmed live 2026-09-24; the old names are still read if present.
+RELEASE_URL = "https://api.github.com/repos/nflverse/nflverse-data/releases/tags/stats_player"
+CITATION_URL = "https://github.com/nflverse/nflverse-data/releases/tag/stats_player"
 TTL = 6 * 60 * 60.0  # actual stats for a finished week don't change intraday; stale beats failed
 MIN_REQUEST_INTERVAL = 0.5
 
@@ -58,6 +63,8 @@ class WeeklyActual:
     week: int
     position: str
     stats: StatLine
+    team: str | None = None  # Sleeper's code for his team that week
+    opponent: str | None = None  # ...and for the team he played
 
 
 class NflverseStatsSource:
@@ -114,7 +121,7 @@ class NflverseStatsSource:
         release = self._http.get_json(
             RELEASE_URL, headers={"Accept": "application/vnd.github+json"}, ttl=TTL
         )
-        wanted = f"player_stats_{self._season}.csv"
+        wanted = f"stats_player_week_{self._season}.csv"
         asset = next((a for a in release.get("assets", []) if a.get("name") == wanted), None)
         if asset is None:
             raise SourceError(f"nflverse has no {wanted} yet (the season may not have started)")
@@ -136,7 +143,7 @@ class NflverseStatsSource:
             match = self._matcher.match_hints(
                 PlayerHints(
                     name=row["player_display_name"],
-                    team=normalize_team(row["recent_team"]),
+                    team=normalize_team(row.get("team") or row.get("recent_team")),
                     position=row["position"],
                     gsis_id=row["player_id"] or None,
                 )
@@ -158,6 +165,8 @@ class NflverseStatsSource:
                     week=int(row["week"]),
                     position=row["position"],
                     stats=_stat_line(row),
+                    team=normalize_team(row.get("team") or row.get("recent_team")),
+                    opponent=normalize_team(row.get("opponent_team")),
                 )
             )
         if unmatched:
@@ -178,7 +187,7 @@ def _stat_line(row: dict[str, str]) -> StatLine:
         pass_cmp=num("completions"),
         pass_yd=num("passing_yards"),
         pass_td=num("passing_tds"),
-        pass_int=num("interceptions"),
+        pass_int=num("passing_interceptions") or num("interceptions"),
         pass_2pt=num("passing_2pt_conversions"),
         rush_att=num("carries"),
         rush_yd=num("rushing_yards"),

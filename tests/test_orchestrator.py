@@ -43,8 +43,8 @@ def poll(now: datetime, *, handled: set[str] | None = None, live: bool = False) 
     ("day", "job", "week"),
     [
         (22, JobType.WAIVER_PREP, 3),  # Tuesday
-        (23, JobType.LOCK_REMINDER, 3),  # Wednesday
-        (24, JobType.LOCK_REMINDER, 3),  # Thursday (the game is tonight)
+        (23, JobType.ROSTER_AUDIT, 3),  # Wednesday: the weekly audit, plus the lock reminder
+        (24, JobType.TRADE_IDEAS, 3),  # Thursday: trade ideas, plus the lock reminder
         (25, JobType.LOCK_REMINDER, 3),  # Friday
         (26, JobType.DAILY, 3),  # Saturday
         (27, JobType.DAILY, 3),  # Sunday morning: game-day polls do the lineup
@@ -82,8 +82,11 @@ def test_out_of_season_is_always_the_plain_daily(season_type: str) -> None:
 
 
 def test_each_job_names_the_agents_it_runs() -> None:
-    lock = plan_morning(et(9, 24, 7), timezone=TZ, state=REGULAR, games=GAMES)
+    lock = plan_morning(et(9, 25, 7), timezone=TZ, state=REGULAR, games=GAMES)  # Friday
     assert lock.agents == {"news_agent", "editor", "lineup_agent"}
+    trades = plan_morning(et(9, 24, 7), timezone=TZ, state=REGULAR, games=GAMES)  # Thursday
+    assert trades.agents == {"news_agent", "editor", "lineup_agent", "trade_analyst"}
+    assert {"trades", "lock_list"} <= trades.steps and trades.run_key == "trade_ideas"
     waiver = plan_morning(et(9, 22, 7), timezone=TZ, state=REGULAR, games=GAMES)
     assert waiver.agents == {"news_agent", "editor", "waiver_agent", "roster_planner"}
     assert {"waivers", "byes"} <= waiver.steps
@@ -222,3 +225,9 @@ def test_every_morning_job_lists_the_watch_alerts() -> None:
     for day in (22, 23, 26, 28):
         plan = plan_morning(et(9, day, 7), timezone=TZ, state=REGULAR, games=GAMES)
         assert "watch_digest" in plan.steps
+
+
+def test_wednesday_audits_the_roster_and_still_reminds_about_locks() -> None:
+    plan = plan_morning(et(9, 23, 7), timezone=TZ, state=REGULAR, games=GAMES)
+    assert {"audit", "roster_auditor", "lock_list", "lineup_agent"} <= plan.steps
+    assert plan.run_key == "roster_audit"

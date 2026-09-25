@@ -1,0 +1,214 @@
+[
+ {
+  "player": {
+   "id": 9821,
+   "name": "Jahmyr Gibbs",
+   "sleeperId": "9221",
+   "position": "RB",
+   "maybeTeam": "DET",
+   "maybeAge": 24.5,
+   "maybeYoe": 3,
+   "maybeDraftInfo": {
+    "year": 2023,
+    "round": 1,
+    "pick": 12
+   }
+  },
+  "value": 10361,
+  "overallRank": 1,
+  "positionRank": 1,
+  "trend30Day": -147,
+  "redraftDynastyValueDifference": 0,
+  "redraftDynastyValuePercDifference": 0,
+  "redraftValue": 10361,
+  "combinedValue": 20722,
+  "maybeMovingStandardDeviation": 0,
+  "maybeMovingStandardDeviationPerc": 0,
+  "maybeMovingStandardDeviationAdjusted": 2,
+  "displayTrend": false,
+  "maybeOwner": null,
+  "starter": false,
+  "maybeTier": 1,
+  "maybeAdp": null,
+  "maybeTradeFrequency": 0.0131,
+  "maybeRosterPercent": 0.9999
+ },
+ {
+  "player": {
+   "id": 9924,
+   "name": "Jaxon Smith-Njigba",
+   "sleeperId": "9488",
+   "position": "WR",
+   "maybeTeam": "SEA",
+   "maybeAge": 24.6,
+   "maybeYoe": 3,
+   "maybeDraftInfo": {
+    "year": 2023,
+    "round": 1,
+    "pick": 20
+   }
+  },
+  "value": 9716,
+  "overallRank": 2,
+  "positionRank": 1,
+  "trend30Day": 735,
+  "redraftDynastyValueDifference": 0,
+  "redraftDynastyValuePercDifference": 0,
+  "redraftValue": 9716,
+  "combinedValue": 19432,
+  "maybeMovingStandardDeviation": 3,
+  "maybeMovingStandardDeviationPerc": 0,
+  "maybeMovingStandardDeviationAdjusted": 2,
+  "displayTrend": false,
+  "maybeOwner": null,
+  "starter": false,
+  "maybeTier": 2,
+  "maybeAdp": null,
+  "maybeTradeFrequency": 0.0124,
+  "maybeRosterPercent": 0.9999
+ },
+ {
+  "player": {
+   "id": 9833,
+   "name": "Bijan Robinson",
+   "sleeperId": "9509",
+   "position": "RB",
+   "maybeTeam": "ATL",
+   "maybeAge": 24.6,
+   "maybeYoe": 3,
+   "maybeDraftInfo": {
+    "year": 2023,
+    "round": 1,
+    "pick": 8
+   }
+  },
+  "value": 9688,
+  "overallRank": 3,
+  "positionRank": 2,
+  "trend30Day": -546,
+  "redraftDynastyValueDifference": 0,
+  "redraftDynastyValuePercDifference": 0,
+  "redraftValue": 9688,
+  "combinedValue": 19376,
+  "maybeMovingStandardDeviation": -1,
+  "maybeMovingStandardDeviationPerc": 0,
+  "maybeMovingStandardDeviationAdjusted": 2,
+  "displayTrend": false,
+  "maybeOwner": null,
+  "starter": false,
+  "maybeTier": 2,
+  "maybeAdp": null,
+  "maybeTradeFrequency": 0.0263,
+  "maybeRosterPercent": 1.0
+ },
+ {
+  "player": {
+   "id": 5856,
+   "name": "Ja'Marr Chase",
+   "sleeperId": "7564",
+   "position": "WR",
+   "maybeTeam": "CIN",
+   "maybeAge": 26.6,
+   "maybeYoe": 5,
+   "maybeDraftInfo": {
+    "year": 2021,
+    "round": 1,
+    "pick": 5
+   }
+  },
+  "value": 9278,
+  "overallRank": 4,
+  "positionRank": 2,
+  "trend30Day": 5,
+  "redraftDynastyValueDifference": 0,
+  "redraftDynastyValuePercDifference": 0,
+  "redraftValue": 9278,
+  "combinedValue": 18556,
+  "maybeMovingStandardDeviation": -2,
+  "maybeMovingStandardDeviationPerc": 0,
+  "maybeMovingStandardDeviationAdjusted": 2,
+  "displayTrend": false,
+  "maybeOwner": null,
+  "starter": false,
+  "maybeTier": 3,
+  "maybeAdp": null,
+  "maybeTradeFrequency": 0.0195,
+  "maybeRosterPercent": 0.9999
+ },
+ {
+  "player": {
+   "id": 3046,
+   "name": "Jonathan Taylor",
+   "sleeperId": "6813",
+   "position": "RB",
+   "maybeTeam": "IND",
+   "maybeAge": 27.7,
+   "maybeYoe": 6,
+   "maybeDraftInfo": {
+    "year": 2020,
+    "round": 2,
+    "pick": 9
+   }
+  },
+  "value": 8938,
+  "overallRank": 5,
+  "positionRank": 3,
+  "trend30Day": 419,
+  "redraftDynastyValueDifference": 0,
+  "redraftDynastyValuePercDifference": 0,
+  "redraftValue": 8938,
+  "combinedValue": 17876,
+  "maybeMovingStandardDeviation": 3,
+  "maybeMovingStandardDeviationPerc": 0,
+  "maybeMovingStandardDeviationAdjusted": 2,
+  "displayTrend": false,
+  "maybeOwner": null,
+  "starter": false,
+  "maybeTier": 4,
+  "maybeAdp": null,
+  "maybeTradeFrequency": 0.0156,
+  "maybeRosterPercent": 0.9998
+ },
+ {
+  "player": {
+   "id": 1527,
+   "name": "Amon-Ra St. Brown",
+   "sleeperId": "7547",
+   "position": "WR",
+   "maybeTeam": "DET",
+   "maybeAge": 26.9,
+   "maybeYoe": 5,
+   "maybeDraftInfo": {
+    "year": 2021,
+    "round": 4,
+    "pick": 7
+   }
+  },
+  "value": 8820,
+  "overallRank": 6,
+  "positionRank": 3,
+  "trend30Day": 342,
+  "redraftDynastyValueDifference": 0,
+  "redraftDynastyValuePercDifference": 0,
+  "redraftValue": 8820,
+  "combinedValue": 17640,
+  "maybeMovingStandardDeviation": -7,
+  "maybeMovingStandardDeviationPerc": 0,
+  "maybeMovingStandardDeviationAdjusted": 2,
+  "displayTrend": false,
+  "maybeOwner": null,
+  "starter": false,
+  "maybeTier": 4,
+  "maybeAdp": null,
+  "maybeTradeFrequency": 0.0144,
+  "maybeRosterPercent": 0.9996
+ },
+ {
+  "player": {
+   "id": 1,
+   "name": "2027 Round 1",
+   "position": "PICK"
+  },
+  "value": 5000
+ }
+]

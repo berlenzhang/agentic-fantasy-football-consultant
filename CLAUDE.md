@@ -181,8 +181,10 @@ categories — never a fantasy-point total; rule 2 needs the full line, not just
   against Sleeper's own public demo league, not guessed. A key it doesn't know is never
   silently ignored — `unsupported_keys()` names it.
 - `ffa.data.nflverse_stats` fetches actual (never projected) weekly stat lines from
-  nflverse's `player_stats` GitHub release, the same route `nflverse_injuries.py` uses (same
-  repo, same avoidance of the robots-disallowed `/releases/download/` URL).
+  nflverse's `stats_player` GitHub release (`stats_player_week_<season>.csv`; the old
+  `player_stats` release stopped before 2025), the same route `nflverse_injuries.py` uses (same
+  repo, same avoidance of the robots-disallowed `/releases/download/` URL). Each row keeps its
+  `team` and `opponent` (for schedule strength).
 - `ffa.sim.variance` estimates outcome spread from those actuals: dispersion of a player's own
   weekly points around his own trailing average, pooled by position/tier/RB-role (a documented
   heuristic, not a derived fact) and stored per league (`store/migrations/0002_...sql`,
@@ -370,7 +372,9 @@ comes from the schedule, not `/state/nfl`. A `Plan` names its job, its steps, an
 
 - **morning** (`daily.yml`, 7am local): daily (News + Editor); Tuesday `waiver_prep` (+ ranked
   waiver claims with FAAB bids and QB/DEF/K streams; see "Waivers"; + bye-week heads-ups and
-  reminders; see "Bye and injury planning"); Wednesday-Friday `lock_reminder` (+ Matchup Scout and
+  reminders; see "Bye and injury planning"); Wednesday `roster_audit` (the lock reminder plus the
+  weekly roster audit; see "Roster audit"); Thursday `trade_ideas` (the lock reminder plus trade
+  proposals; see "Trade ideas"); Friday `lock_reminder` (+ Matchup Scout and
   Lineup agent, + which of your players lock before Sunday); Monday `monday_recap` (+ the week's score
   and who's left). Out of season, always daily.
 - **poll** (`poll.yml`, every 15 minutes Sunday/Monday night, every 3 hours otherwise): the
@@ -417,6 +421,48 @@ agent, drop mine and unlocked; rejections logged in the store), and the Waiver a
   claim/wait/pass. `WAIVER_RUN_TIME` is set by hand from the Sleeper app, since the API's
   `waiver_day_of_week` isn't documented; its raw value is shown alongside.
 - Agent failure falls back to code's ranking by season gain at a default tier, and the email says so.
+
+## Trade ideas
+
+Thursday's `trade_ideas` job (the lock reminder plus trades; skipped with a note once the league's
+`trade_deadline` week has passed). Values come from FantasyCalc (`data/fantasycalc.py`, one
+documented endpoint, cached a day, format from the league's own settings); credit "FantasyCalc"
+with a link wherever a value is shown (their terms).
+
+- `sim/trades.py` (all code): per team and position, **needs** (fewer starter-caliber players than
+  it starts) and **surplus** (more), against the league's starter line (the (teams x slots)-th best
+  ROS rate). Partners have surplus where I need help (complementary when it runs both ways; manager
+  tendencies from the transaction watch are shown alongside). Proposals: `one_for_one`,
+  `positional_swap`, `two_for_one` (I send two), `one_for_two` (I send one). Fairness is the smaller
+  side's FantasyCalc value over the larger's (plain sums, below 0.8 not offered); both teams' ROS
+  lineup-point change and this week's win probability are scored; only trades that help me are kept.
+- **Untouchables** (`UNTOUCHABLE_PLAYERS`, Sleeper ids or full names; an ambiguous name protects
+  every match, an unmatched entry is reported in the email) are never offered: excluded when
+  proposals are built, and rejected again by `validate/output.py`'s `validate_trade` (rule
+  `untouchable`, plus both rosters, locks, duplicates), rejections logged.
+- The Trade Analyst (`agents/trade_agent.py`) picks up to 3 and writes the rationale and a message
+  draft; code rejects a draft that doesn't name every player in the deal or quotes a trade value.
+  Failure falls back to code's top 3 with a template message.
+
+## Roster audit
+
+Wednesday's `roster_audit` job (the lock reminder plus the audit, once a week). `sim/audit.py` runs
+the deterministic checks; `agents/auditor_agent.py` (the Roster Auditor) only orders the findings,
+picks one of each finding's fixes (or -1, no move), and writes the note. Its failure falls back to
+code's order (by impact) and first fix. The top 6 go in the email; all are saved as a recommendation.
+
+- Checks (heuristics stated in the module): `thin` (fewer players above replacement than a position
+  starts, plus one backup; replacement = the best free agent's ROS rate), `below_replacement`,
+  `injury_risk` (a starter with no stat line in 6+ of his last games, last season plus this one —
+  counts IR, inactives, and benchings alike, and says so — with no backup above replacement),
+  `usage_down`, `no_handcuff` (Sleeper depth chart #2 behind a starting #1 RB, not on my roster),
+  `tough_schedule` (remaining opponents in the toughest quarter by fantasy points allowed to the
+  position, this league's scoring, once 3 weeks of nflverse data exist; descriptive only), and
+  `bye_week` (the bye grid's problem weeks, folded in).
+- Fixes: `waiver_add` (the top free agent at the position by season points gained, with the
+  cheapest drop), `trade_target` (the rival-rostered player who'd add the most, with his owner's
+  trades/activity from `manager_tendencies`; the gain is labeled "before what you'd send back"), a
+  named handcuff, or monitor. Only the top 10 per position by ROS rate are evaluated.
 
 ## Bye and injury planning
 

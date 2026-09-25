@@ -119,7 +119,10 @@ it is built in-house here (rule 2), and none of it is wired into a CLI command y
 
 `.github/workflows/daily.yml` runs `ffa orchestrate --trigger morning` on a schedule, which
 picks the day's job (daily; Tuesday waiver prep with ranked claims, FAAB bids, QB/DEF/K
-streams, and bye-week heads-ups three weeks out and reminders the week before; Wednesday-Friday lock reminder; Monday recap);
+streams, and bye-week heads-ups three weeks out and reminders the week before; Wednesday roster
+audit, a prioritized weakness report with a fix for each; Thursday trade ideas scored on
+FantasyCalc values with ready-to-send message drafts, never offering anyone in
+`UNTOUCHABLE_PLAYERS`; a lock reminder Wednesday through Friday; Monday recap);
 `daily-backup.yml` runs it again two hours later, but only for a league whose primary run today
 didn't record success (see `--skip-if-succeeded-today` below). `poll.yml` runs
 `ffa orchestrate --trigger poll` every 3 hours (the transaction watch: notable drops, rival trades

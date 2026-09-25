@@ -10,19 +10,24 @@ from typing import Any
 from conftest import LineupScenario, load_games
 from ffa.agents.base import AgentClient
 from ffa.agents.news_agent import ClassifiedNews
+from ffa.data.fantasycalc import TradeValue
 from ffa.data.news import NewsItem
 from ffa.data.projections import ProjectedStatLine, StatLine
 from ffa.data.schedule import EASTERN
 from ffa.data.weather import GameWeather
 from ffa.jobs.daily import LeagueContext, LeagueExtras
 from ffa.jobs.steps import (
+    AuditInputs,
     ByeInputs,
     LineupInputs,
+    TradeInputs,
     WaiverInputs,
+    audit_step,
     bye_step,
     lineup_step,
     lock_list,
     recap,
+    trade_step,
     waiver_step,
     weather_items,
 )
@@ -507,3 +512,160 @@ def test_weeks_that_arent_due_or_arent_problems_say_nothing(
         ctx, bye_inputs(lineup_scenario, store, messages, bye_season({8: {"SF", "LAR"}})), []
     )
     assert extras == LeagueExtras() and messages.calls == []
+
+
+# -- the weekly roster audit (Wednesday) -----------------------------------------------------------
+
+
+class RankFindings:
+    """A fake model: findings in the order listed, each with its first fix, or -1 if none."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        prompt = kwargs["messages"][0]["content"]
+        ids, fixes = [], []
+        for block in re.split(r"^(?=Finding \d+ )", prompt, flags=re.M):
+            found = re.match(r"Finding (\d+) ", block)
+            if found:
+                ids.append(int(found.group(1)))
+                first = re.search(r"Fix (\d+) \[", block)
+                fixes.append(int(first.group(1)) if first else -1)
+        answer = {"finding_ids": ids, "fix_ids": fixes, "notes": [f"Note {i}." for i in ids]}
+        block = SimpleNamespace(type="tool_use", id="t", name="respond", input=answer)
+        return SimpleNamespace(content=[block], usage=usage(), stop_reason="tool_use")
+
+
+def audit_inputs(
+    s: LineupScenario, store: StateStore, messages: Any, games: list[Any], *, ros: bool = True
+) -> AuditInputs:
+    lines = [
+        pr.model_copy(update={"stats": StatLine(rec_yd=pr.stats.rec_yd * 6)})
+        for pr in projections(s)
+    ]
+    return AuditInputs(
+        week=3,
+        games=games,
+        ros=lines if ros else [],
+        ros_files=("ros.csv",),
+        actuals=[],
+        previous=[],
+        usage=None,
+        users=lambda _lid: [],
+        agent_client=AgentClient(client=SimpleNamespace(messages=messages), daily_cap_usd=5.0),
+        model="claude-sonnet-5",
+        store=store,
+        notes=("nflverse 2026 stats unavailable: test",),
+    )
+
+
+def test_wednesday_audit_reports_prioritized_weaknesses_with_byes_folded_in(
+    lineup_scenario: LineupScenario, tmp_path: Any
+) -> None:
+    store, run_id = store_with_run(tmp_path, lineup_scenario.league.league_id)
+    ctx = LeagueContext(**{**vars(waiver_context(lineup_scenario, run_id))})
+    messages = RankFindings()
+    games = bye_season({6: {"SF", "LAR"}})
+    extras = audit_step(ctx, audit_inputs(lineup_scenario, store, messages, games))
+    assert len(messages.calls) == 1
+    headlines = [i.headline for i in extras.watch]
+    assert headlines[0].startswith("Audit #1: ")
+    assert "Audit" in headlines[-1] and any("Week 6 is short-handed" in h for h in headlines)
+    assert extras.notes[0] == "nflverse 2026 stats unavailable: test"
+    [saved] = store.recommendations_for_run(run_id)
+    assert saved.agent == "roster_auditor" and saved.payload[0]["rank"] == 1
+
+
+def test_no_ros_projections_means_no_audit(lineup_scenario: LineupScenario, tmp_path: Any) -> None:
+    store, run_id = store_with_run(tmp_path, lineup_scenario.league.league_id)
+    ctx = LeagueContext(**{**vars(context(lineup_scenario)), "run_id": run_id})
+    messages = RankFindings()
+    extras = audit_step(ctx, audit_inputs(lineup_scenario, store, messages, GAMES, ros=False))
+    assert extras.degraded_flags == ("projections_missing",) and messages.calls == []
+
+
+# -- trade ideas (Thursday) ------------------------------------------------------------------
+
+
+class PitchFirst:
+    """A fake Trade Analyst: picks proposal 0 and writes a message naming its players."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def create(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        prompt = kwargs["messages"][0]["content"]
+        section = prompt.split("Proposal 0 ")[1].split("\nProposal ")[0]
+        sent = re.search(r"I send: (.*)", section)
+        got = re.search(r"I get: (.*)", section)
+        assert sent and got
+        answer = {
+            "proposal_ids": [0],
+            "rationales": ["It fills your need."],
+            "messages": [f"Would you do {got.group(1)} for {sent.group(1)}?"],
+        }
+        block = SimpleNamespace(type="tool_use", id="t", name="respond", input=answer)
+        return SimpleNamespace(content=[block], usage=usage(), stop_reason="tool_use")
+
+
+def trade_inputs(
+    s: LineupScenario,
+    store: StateStore,
+    messages: Any,
+    *,
+    untouchable: str = "",
+    values: Any = None,
+) -> TradeInputs:
+    ros = [
+        pr.model_copy(update={"stats": StatLine(rec_yd=pr.stats.rec_yd * 6)})
+        for pr in projections(s)
+    ]
+
+    def fake_values(_fmt: Any) -> dict[str, TradeValue]:
+        return {
+            pid: TradeValue(pid, pid, "?", int(pts * 300), None, None, None)
+            for pid, pts in s.points.items()
+        }
+
+    return TradeInputs(
+        week=3,
+        games=bye_season({}),
+        ros=ros,
+        ros_files=("ros.csv",),
+        weekly=[],
+        fantasycalc=values or fake_values,
+        users=lambda _lid: [],
+        matchups=lambda _lid: list(s.matchups),
+        buckets=lambda _lid: [],
+        untouchable=untouchable,
+        agent_client=AgentClient(client=SimpleNamespace(messages=messages), daily_cap_usd=5.0),
+        model="claude-sonnet-5",
+        store=store,
+    )
+
+
+def test_no_trade_ideas_after_the_deadline_or_without_values(
+    lineup_scenario: LineupScenario, tmp_path: Any
+) -> None:
+    from ffa.data.news import SourceError
+
+    store, run_id = store_with_run(tmp_path, lineup_scenario.league.league_id)
+    ctx = LeagueContext(**{**vars(context(lineup_scenario)), "run_id": run_id})
+    late = ctx.league.model_copy(
+        update={"settings": ctx.league.settings.model_copy(update={"trade_deadline": 2})}
+    )
+    past = trade_step(
+        LeagueContext(**{**vars(ctx), "league": late}),
+        trade_inputs(lineup_scenario, store, PitchFirst()),
+    )
+    assert past.notes == ("The trade deadline (week 2) has passed.",)
+
+    def down(_fmt: Any) -> dict[str, TradeValue]:
+        raise SourceError("FantasyCalc is down")
+
+    messages = PitchFirst()
+    extras = trade_step(ctx, trade_inputs(lineup_scenario, store, messages, values=down))
+    assert extras.degraded_flags == ("trade_values_unavailable",) and messages.calls == []

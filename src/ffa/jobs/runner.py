@@ -11,7 +11,7 @@ slate: no email, no push, and nothing recorded, so a later poll in the same wind
 """
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -19,6 +19,7 @@ from ffa.agents.base import AgentClient
 from ffa.agents.evidence import Evidence
 from ffa.config import Settings
 from ffa.data.csv_projections import import_projections_dir
+from ffa.data.fantasycalc import TradeValue, ValueFormat
 from ffa.data.matching import Matcher
 from ffa.data.news import SourceError
 from ffa.data.news_service import NewsService
@@ -40,13 +41,17 @@ from ffa.jobs.daily import (
 from ffa.jobs.orchestrator import SLATE_GAP, JobType, Plan
 from ffa.jobs.steps import (
     BYE_CHANNEL,
+    AuditInputs,
     ByeInputs,
     LineupInputs,
+    TradeInputs,
     WaiverInputs,
+    audit_step,
     bye_step,
     lineup_step,
     lock_list,
     recap,
+    trade_step,
     waiver_step,
     weather_items,
 )
@@ -81,6 +86,8 @@ class Services:
     weather: OpenMeteoClient | None = None
     # (players, season) -> nflverse weekly actuals, for waiver usage changes
     stats: Callable[[dict[str, Player], int], list[WeeklyActual]] | None = None
+    # a league's value format -> FantasyCalc trade values by Sleeper id
+    trade_values: Callable[[ValueFormat], Mapping[str, TradeValue]] | None = None
 
 
 @dataclass(frozen=True)
@@ -164,6 +171,12 @@ def execute(
     if "byes" in steps:
         bye_inputs = _bye_inputs(plan, settings, services, players, games)
         parts.append(lambda ctx: bye_step(ctx, bye_inputs, bye_keys))
+    if "audit" in steps:
+        audit_inputs = _audit_inputs(plan, settings, services, players, games)
+        parts.append(lambda ctx: audit_step(ctx, audit_inputs))
+    if "trades" in steps:
+        trade_inputs = _trade_inputs(plan, settings, services, players, games)
+        parts.append(lambda ctx: trade_step(ctx, trade_inputs))
     listed: list[int] = []  # watch alerts shown in this email, marked emailed once it's sent
     if "watch_digest" in steps:
         parts.append(lambda ctx: _watch_digest(ctx, services.store, listed))
@@ -271,6 +284,77 @@ def _projections(
         settings.projections_dir, Matcher(players), season=season, week=week
     )
     return report.items, tuple(report.files_ok)
+
+
+def _trade_inputs(
+    plan: Plan,
+    settings: Settings,
+    services: Services,
+    players: dict[str, Player],
+    games: Sequence[Game],
+) -> TradeInputs:
+    matcher = Matcher(players)
+    ros = import_projections_dir(
+        settings.ros_projections_dir, matcher, season=plan.season, week=plan.week
+    )
+    weekly, _files = _projections(settings, players, plan.season, plan.week)
+
+    def no_values(_fmt: ValueFormat) -> dict[str, TradeValue]:
+        raise SourceError("no FantasyCalc client configured")
+
+    return TradeInputs(
+        week=plan.week,
+        games=games,
+        ros=ros.items,
+        ros_files=tuple(ros.files_ok),
+        weekly=weekly,
+        fantasycalc=services.trade_values or no_values,
+        users=services.sleeper.get_league_users,
+        matchups=lambda lid: services.sleeper.get_matchups(lid, plan.week),
+        buckets=lambda lid: services.store.latest_distribution_params(lid),
+        untouchable=settings.untouchable_players,
+        agent_client=services.agent_client,
+        model=settings.trade_analyst_model,
+        store=services.store,
+    )
+
+
+def _audit_inputs(
+    plan: Plan,
+    settings: Settings,
+    services: Services,
+    players: dict[str, Player],
+    games: Sequence[Game],
+) -> AuditInputs:
+    ros = import_projections_dir(
+        settings.ros_projections_dir, Matcher(players), season=plan.season, week=plan.week
+    )
+    notes: list[str] = []
+    actuals: list[WeeklyActual] = []
+    previous: list[WeeklyActual] = []
+    if services.stats is None:
+        notes.append("nflverse stats weren't loaded: usage, games missed, and schedule unchecked.")
+    else:
+        for season, into in ((plan.season, actuals), (plan.season - 1, previous)):
+            try:
+                into.extend(services.stats(players, season))
+            except (HttpError, SourceError) as exc:
+                log.warning("nflverse stats %s unavailable: %s", season, exc)
+                notes.append(f"nflverse {season} stats unavailable: {exc}")
+    return AuditInputs(
+        week=plan.week,
+        games=games,
+        ros=ros.items,
+        ros_files=tuple(ros.files_ok),
+        actuals=actuals,
+        previous=previous,
+        usage=usage_changes(actuals) if actuals else None,
+        users=services.sleeper.get_league_users,
+        agent_client=services.agent_client,
+        model=settings.roster_auditor_model,
+        store=services.store,
+        notes=tuple(notes),
+    )
 
 
 def _bye_inputs(

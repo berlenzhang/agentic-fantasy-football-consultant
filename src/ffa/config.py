@@ -44,6 +44,13 @@ class Settings(BaseSettings):
     waiver_agent_model: str = "claude-sonnet-5"
     # The Roster Planner (agents/bye_agent.py): picks fixes for bye/injury weeks in the grid.
     roster_planner_model: str = "claude-sonnet-5"
+    # The Roster Auditor (agents/auditor_agent.py): prioritizes the weekly weakness report.
+    roster_auditor_model: str = "claude-sonnet-5"
+    # The Trade Analyst (agents/trade_agent.py): picks and pitches code-scored trade proposals.
+    trade_analyst_model: str = "claude-sonnet-5"
+    # Players the Trade Analyst must never offer: comma-separated Sleeper player ids or full
+    # names ("4046, Puka Nacua"). A name matching several players protects all of them.
+    untouchable_players: str = ""
     # When waivers process, as the Sleeper app shows it — the API's waiver_day_of_week isn't
     # documented well enough to trust. "Wed 03:00" (in TIMEZONE) for every league, or per
     # league: "123=Wed 03:00,456=Thu 00:00". Blank: shown as "not set".

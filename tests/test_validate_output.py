@@ -19,6 +19,7 @@ from ffa.validate.output import (
     fallback_lineup,
     validate_claim,
     validate_lineup,
+    validate_trade,
 )
 
 LEAGUE_ID = "900000000000000002"
@@ -354,3 +355,34 @@ def test_a_claim_must_drop_my_own_unlocked_player() -> None:
     assert claim_rules("fa_wr", "o_wr") == [("not_on_roster", "o_wr")]
     assert claim_rules("fa_wr", "wr2", locked=frozenset({"wr2"})) == [("locked", "wr2")]
     assert next(r for r, _ in claim_rules("wr2", "wr2")) == "duplicate"
+
+
+# -- trades --------------------------------------------------------------------------------------
+
+
+def trade_rules(give: list[str], get: list[str], **kw: Any) -> list[tuple[str, str]]:
+    untouchable = kw.pop("untouchable", frozenset())
+    return [
+        (v.rule, v.player_id or "")
+        for v in validate_trade(give, get, THEIRS, facts(**kw), untouchable)
+    ]
+
+
+def test_a_trade_of_mine_for_theirs_is_valid() -> None:
+    assert trade_rules(["wr2"], ["o_wr"]) == []
+
+
+def test_an_untouchable_player_can_never_be_sent() -> None:
+    assert trade_rules(["wr2"], ["o_wr"], untouchable=frozenset({"wr2"})) == [
+        ("untouchable", "wr2")
+    ]
+
+
+def test_both_sides_must_be_on_the_right_rosters() -> None:
+    assert trade_rules(["o_wr"], ["wr2"]) == [("not_on_roster", "o_wr"), ("not_on_roster", "wr2")]
+
+
+def test_empty_duplicated_or_locked_trades_are_refused() -> None:
+    assert [r for r, _ in trade_rules([], ["o_wr"])] == ["malformed"]
+    assert ("duplicate", "wr2") in trade_rules(["wr2", "wr2"], ["o_wr"])
+    assert trade_rules(["wr2"], ["o_wr"], locked=frozenset({"o_wr"})) == [("locked", "o_wr")]

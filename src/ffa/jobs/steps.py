@@ -12,15 +12,25 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
+from typing import Protocol
 
+from ffa.agents.auditor_agent import AGENT_NAME as AUDITOR_AGENT
+from ffa.agents.auditor_agent import fallback_report, write_report
 from ffa.agents.base import AgentClient, AgentError
 from ffa.agents.bye_agent import AGENT_NAME as PLANNER_AGENT
 from ffa.agents.bye_agent import ByeIssue, Stage, fallback_plans, plan_fixes, summarize
 from ffa.agents.evidence import Evidence, players_concerned
 from ffa.agents.lineup_agent import AGENT_NAME as LINEUP_AGENT
 from ffa.agents.lineup_agent import recommend_lineup
+from ffa.agents.trade_agent import AGENT_NAME as TRADE_AGENT
+from ffa.agents.trade_agent import fallback_picks, pick_trades
 from ffa.agents.waiver_agent import AGENT_NAME as WAIVER_AGENT
 from ffa.agents.waiver_agent import WaiverAdvice, advise_waivers, fallback_advice
+from ffa.data.fantasycalc import ATTRIBUTION as TRADE_VALUE_CREDIT
+from ffa.data.fantasycalc import SITE_URL as FANTASYCALC_URL
+from ffa.data.fantasycalc import TradeValue, ValueFormat, value_format
+from ffa.data.news import SourceError
+from ffa.data.nflverse_stats import WeeklyActual
 from ffa.data.projections import ProjectedStatLine
 from ffa.data.schedule import CITATION_URL as SCHEDULE_URL
 from ffa.data.schedule import (
@@ -35,6 +45,7 @@ from ffa.data.weather import ATTRIBUTION, GameWeather
 from ffa.email.content import DigestItem
 from ffa.http import HttpError
 from ffa.jobs.daily import LeagueContext, LeagueExtras
+from ffa.sim.audit import AuditContext, audit
 from ffa.sim.byes import (
     LAST_WEEK,
     ByeGrid,
@@ -56,6 +67,7 @@ from ffa.sim.scout import (
     scout_matchup,
     unavailable_players,
 )
+from ffa.sim.trades import generate_proposals, resolve_untouchables, team_profiles
 from ffa.sim.waivers import (
     STREAM_POSITIONS,
     ClaimOption,
@@ -83,6 +95,7 @@ from ffa.validate.output import (
     RosterFacts,
     approve_lineup,
     validate_claim,
+    validate_trade,
 )
 
 log = logging.getLogger(__name__)
@@ -296,9 +309,24 @@ def waiver_step(ctx: LeagueContext, inputs: WaiverInputs) -> LeagueExtras:
     return _waiver_items(advice, players, notes)
 
 
+class _WeekSource(Protocol):
+    """What :func:`_week_model` reads from a step's inputs (waivers, trades)."""
+
+    @property
+    def week(self) -> int: ...
+    @property
+    def games(self) -> Sequence[Game]: ...
+    @property
+    def matchups(self) -> Callable[[str], list[Matchup]]: ...
+    @property
+    def buckets(self) -> Callable[[str], Sequence[Bucket]]: ...
+    @property
+    def n(self) -> int: ...
+
+
 def _week_model(
     ctx: LeagueContext,
-    inputs: WaiverInputs,
+    inputs: _WeekSource,
     points: Mapping[str, float],
     pool: Sequence[str],
 ) -> tuple[WeekModel | None, str | None]:
@@ -542,6 +570,21 @@ def bye_step(ctx: LeagueContext, inputs: ByeInputs, pending: list[tuple[str, str
     return LeagueExtras(action_needed=tuple(reminders), watch=tuple(heads_up), notes=tuple(notes))
 
 
+def _team_names(ctx: LeagueContext, users: Callable[[str], list[LeagueUser]]) -> dict[int, str]:
+    """Roster id -> the manager's team name (or display name), for naming trade partners."""
+    try:
+        by_id = {u.user_id: u for u in users(ctx.league_id)}
+    except HttpError:
+        by_id = {}
+    names = {}
+    for r in ctx.rosters:
+        user = by_id.get(r.owner_id or "")
+        names[r.roster_id] = (user.team_name or user.display_name if user else None) or (
+            f"Team {r.roster_id}"
+        )
+    return names
+
+
 def _names(players: Mapping[str, Player], ids: Sequence[str]) -> str:
     return ", ".join(_name(players, p) for p in ids)
 
@@ -595,6 +638,269 @@ def _with_win_probabilities(
         n=inputs.n,
     )
     return replace(row, win_full=win_full, win_actual=win_actual)
+
+
+# -- Wednesday: the weekly roster audit ------------------------------------------------------------
+
+AUDIT_ITEMS_SHOWN = 6
+
+
+@dataclass(frozen=True)
+class AuditInputs:
+    """What the audit step needs beyond one league's context, gathered once per run."""
+
+    week: int
+    games: Sequence[Game]
+    ros: Sequence[ProjectedStatLine]
+    ros_files: tuple[str, ...]
+    actuals: Sequence[WeeklyActual]  # this season, from nflverse
+    previous: Sequence[WeeklyActual]  # last season
+    usage: Mapping[str, UsageChange] | None
+    users: Callable[[str], list[LeagueUser]]
+    agent_client: AgentClient
+    model: str
+    store: StateStore
+    notes: tuple[str, ...] = ()  # what couldn't be loaded, for every league
+
+
+def audit_step(ctx: LeagueContext, inputs: AuditInputs) -> LeagueExtras:
+    """The weekly weakness report: code's findings (bye weeks folded in), prioritized and fixed
+    by the Roster Auditor, top :data:`AUDIT_ITEMS_SHOWN` in the email."""
+    notes = list(inputs.notes)
+    if not inputs.ros:
+        notes.append("No rest-of-season projections imported, so the roster audit didn't run.")
+        return LeagueExtras(notes=tuple(notes), degraded_flags=("projections_missing",))
+    league, players, roster = ctx.league, ctx.players, ctx.roster
+    slots, week = league.starter_slots, inputs.week
+    ros_points = fantasy_points(inputs.ros, league.scoring_settings, players)
+    season = season_model(ros_points, players, inputs.games, from_week=week, slots=slots)
+    parked = {*roster.reserve, *roster.taxi}
+    active = [p for p in roster.players if p not in parked]
+    names = _team_names(ctx, inputs.users)
+    audit_ctx = AuditContext(
+        roster=active,
+        rosters=ctx.rosters,
+        my_roster_id=roster.roster_id,
+        players=players,
+        slots=slots,
+        season=season,
+        free_agents=free_agents(players, ctx.rosters),
+        team_names=names,
+        tendencies={t.roster_id: t.metrics for t in inputs.store.latest_tendencies(ctx.league_id)},
+        ros_source="rest-of-season projections: " + ", ".join(inputs.ros_files),
+    )
+    try:
+        grid = build_grid(
+            active, players, inputs.games, slots, current_week=week, rates=season.rate
+        )
+        findings = audit(
+            audit_ctx,
+            actuals=inputs.actuals,
+            previous=inputs.previous,
+            usage=inputs.usage or {},
+            games=inputs.games,
+            current_week=week,
+            scoring=league.scoring_settings,
+            grid=grid,
+        )
+    except ValueError as exc:  # a roster slot the optimizer doesn't know (IDP, say)
+        notes.append(f"The roster audit couldn't run: {exc}")
+        return LeagueExtras(notes=tuple(notes), degraded_flags=("audit_unavailable",))
+    if not findings:
+        notes.append("Roster audit: no weaknesses found this week.")
+        return LeagueExtras(notes=tuple(notes))
+
+    try:
+        report = write_report(inputs.agent_client, inputs.model, findings)
+    except AgentError as exc:
+        log.warning("%s: roster auditor failed: %s", ctx.league_id, exc)
+        report = fallback_report(findings)
+        notes.append("The roster auditor couldn't run today: findings are ranked by impact only.")
+
+    inputs.store.save_recommendation(
+        league_id=ctx.league_id,
+        run_id=ctx.run_id,
+        agent=AUDITOR_AGENT,
+        payload=[
+            {
+                "rank": item.rank,
+                "kind": item.finding.kind,
+                "headline": item.finding.headline,
+                "facts": list(item.finding.facts),
+                "fix": item.fix.kind if item.fix else None,
+                "fix_detail": item.fix.detail if item.fix else None,
+                "note": item.note,
+            }
+            for item in report.items
+        ],
+        sources=sorted({s for item in report.items for s in item.finding.sources}),
+    )
+    shown = report.items[:AUDIT_ITEMS_SHOWN]
+    items = tuple(
+        DigestItem(
+            headline=f"Audit #{item.rank}: {item.finding.headline}",
+            detail=item.note
+            + (f" Move: {item.fix.detail}." if item.fix else " No move for now.")
+            + f" ({'; '.join(item.finding.facts)}.)",
+            sources=(*item.finding.sources, SIMULATION_SOURCE),
+        )
+        for item in shown
+    )
+    if len(report.items) > len(shown):
+        notes.append(
+            f"Roster audit: {len(report.items) - len(shown)} lower-priority finding(s) not shown."
+        )
+    return LeagueExtras(watch=items, notes=tuple(notes))
+
+
+# -- Thursday: trade ideas ------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TradeInputs:
+    """What the trade step needs beyond one league's context, gathered once per run."""
+
+    week: int
+    games: Sequence[Game]
+    ros: Sequence[ProjectedStatLine]
+    ros_files: tuple[str, ...]
+    weekly: Sequence[ProjectedStatLine]
+    fantasycalc: Callable[[ValueFormat], Mapping[str, TradeValue]]
+    users: Callable[[str], list[LeagueUser]]
+    matchups: Callable[[str], list[Matchup]]
+    buckets: Callable[[str], Sequence[Bucket]]
+    untouchable: str  # UNTOUCHABLE_PLAYERS, as configured
+    agent_client: AgentClient
+    model: str
+    store: StateStore
+    n: int = 4_000
+
+
+def trade_step(ctx: LeagueContext, inputs: TradeInputs) -> LeagueExtras:
+    """Trade proposals from complementary partners, code-scored, picked and pitched by the
+    Trade Analyst. Never offers an untouchable player; stops at the trade deadline."""
+    league, players, roster = ctx.league, ctx.players, ctx.roster
+    week, slots = inputs.week, league.starter_slots
+    deadline = league.settings.trade_deadline
+    if deadline is not None and deadline <= LAST_WEEK and week > deadline:
+        return LeagueExtras(notes=(f"The trade deadline (week {deadline}) has passed.",))
+    untouchable, unresolved = resolve_untouchables(inputs.untouchable, players)
+    notes: list[str] = []
+    if unresolved:
+        notes.append(
+            "UNTOUCHABLE_PLAYERS entries matching no player (fix them so they're protected): "
+            + ", ".join(unresolved)
+        )
+    if not inputs.ros:
+        notes.append("No rest-of-season projections imported, so no trade ideas this week.")
+        return LeagueExtras(notes=tuple(notes), degraded_flags=("projections_missing",))
+    try:
+        values = inputs.fantasycalc(value_format(league))
+    except (HttpError, SourceError) as exc:
+        notes.append(f"FantasyCalc trade values are unavailable: {exc}")
+        return LeagueExtras(notes=tuple(notes), degraded_flags=("trade_values_unavailable",))
+
+    ros_points = fantasy_points(inputs.ros, league.scoring_settings, players)
+    season = season_model(ros_points, players, inputs.games, from_week=week, slots=slots)
+    names = _team_names(ctx, inputs.users)
+    tendencies = {t.roster_id: t.metrics for t in inputs.store.latest_tendencies(ctx.league_id)}
+    try:
+        profiles = team_profiles(ctx.rosters, season, slots, names, tendencies)
+        me = profiles[roster.roster_id]
+        week_model_ = None
+        if inputs.weekly:
+            weekly_points = fantasy_points(inputs.weekly, league.scoring_settings, players)
+            pool = [p for prof in profiles.values() for p in prof.players]
+            week_model_, note = _week_model(ctx, inputs, weekly_points, pool)
+            if note:
+                notes.append(note)
+        proposals = generate_proposals(
+            me, profiles, season=season, values=values, untouchable=untouchable, week=week_model_
+        )
+    except ValueError as exc:  # a roster slot the optimizer doesn't know (IDP, say)
+        notes.append(f"Trade ideas couldn't be built: {exc}")
+        return LeagueExtras(notes=tuple(notes), degraded_flags=("trades_unavailable",))
+
+    facts = RosterFacts.from_sleeper(league, roster, ctx.rosters, players)
+    rosters = {r.roster_id: r for r in ctx.rosters}
+    valid = []
+    for proposal in proposals:
+        violations = validate_trade(
+            proposal.give, proposal.get, rosters[proposal.partner], facts, untouchable
+        )
+        if violations:
+            inputs.store.log_rejection(
+                league_id=ctx.league_id,
+                run_id=ctx.run_id,
+                agent=TRADE_AGENT,
+                attempt=1,
+                payload={
+                    "give": list(proposal.give),
+                    "get": list(proposal.get),
+                    "partner": proposal.partner,
+                },
+                violations=[asdict(v) for v in violations],
+            )
+        else:
+            valid.append(proposal)
+    proposals = [replace(p, proposal_id=i) for i, p in enumerate(valid)]
+    if not proposals:
+        notes.append("No fair trade this week would add projected points to your lineup.")
+        return LeagueExtras(notes=tuple(notes))
+
+    try:
+        advice = pick_trades(inputs.agent_client, inputs.model, proposals, me, profiles, players)
+    except AgentError as exc:
+        log.warning("%s: trade analyst failed: %s", ctx.league_id, exc)
+        advice = fallback_picks(proposals, players)
+        notes.append("The trade analyst couldn't run today: ideas are ranked by projection only.")
+
+    inputs.store.save_recommendation(
+        league_id=ctx.league_id,
+        run_id=ctx.run_id,
+        agent=TRADE_AGENT,
+        payload=[
+            {
+                "rank": pick.rank,
+                "kind": pick.proposal.kind,
+                "partner": pick.proposal.partner_name,
+                "give": list(pick.proposal.give),
+                "get": list(pick.proposal.get),
+                "fairness": round(pick.proposal.fairness, 3),
+                "my_gain": pick.proposal.my_gain,
+                "partner_gain": pick.proposal.partner_gain,
+                "rationale": pick.rationale,
+                "message": pick.message,
+            }
+            for pick in advice.picks
+        ],
+        sources=[FANTASYCALC_URL],
+    )
+    ros_label = "rest-of-season projections: " + ", ".join(inputs.ros_files)
+    items = []
+    for pick in advice.picks:
+        p = pick.proposal
+        numbers = [
+            f"{TRADE_VALUE_CREDIT}: you send {p.give_value}, you get {p.get_value} "
+            f"({p.fairness:.0%} even)",
+            f"rest of season {p.my_gain:+.1f} projected lineup points for you, "
+            f"{p.partner_gain:+.1f} for them",
+        ]
+        if p.win_before is not None and p.win_after is not None:
+            numbers.append(f"win probability this week {p.win_before:.0%} → {p.win_after:.0%}")
+        items.append(
+            DigestItem(
+                headline=f"Trade idea #{pick.rank}: send {_names(players, p.give)} to "
+                f"{p.partner_name} for {_names(players, p.get)}",
+                detail=f"{pick.rationale} ({'; '.join(numbers)}.) "
+                f"Message draft: \u201c{pick.message}\u201d",
+                sources=(FANTASYCALC_URL, ros_label, SIMULATION_SOURCE),
+            )
+        )
+    protected = sorted(untouchable & set(roster.players))
+    if protected:
+        notes.append(f"Protected from trade ideas: {_names(players, protected)}.")
+    return LeagueExtras(watch=tuple(items), notes=tuple(notes))
 
 
 # -- Monday: recap -------------------------------------------------------------------------------

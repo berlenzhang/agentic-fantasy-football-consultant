@@ -18,6 +18,7 @@ treated as disallowing everything, so the source is skipped rather than fetched.
 | nflverse game schedule | yes | GitHub REST API | Same repo and route; see below. Feeds the Orchestrator (kickoffs, byes, locks). |
 | Open-Meteo forecasts | yes | its documented API, **not** robots-gated | `robots.txt` disallows everything; the terms invite API use. See below. |
 | ntfy.sh (push) | yes, outbound only | its publish API | We send notifications; nothing is fetched. See below. |
+| FantasyCalc trade values | yes | its documented API (`GET /values/current`) | Non-commercial use with attribution; see below. |
 
 ## The official NFL injury report
 
@@ -72,11 +73,14 @@ report, so only what's specific to this release needs recording.
 
 - **Provenance and license.** Same repository as the injury report: nflverse republishes it,
   the repo declares CC-BY-4.0, and the same caveat applies — nflverse's license cannot grant
-  rights beyond what its own upstream source has. Confirmed live on 2026-09-22: the release
-  tag is `player_stats`, with a per-season asset named `player_stats_<season>.csv` (a rolling
-  file, updated during that season) and, once a season finishes, an additional archival
-  `player_stats_season_<season>.csv`. This system reads the rolling per-season file, matching
-  `injuries_<season>.csv`'s naming pattern.
+  rights beyond what its own upstream source has. **Moved (checked 2026-09-24):** the old
+  `player_stats` release (`player_stats_<season>.csv`, with `recent_team`) has no 2025 or 2026
+  file in any of its 1,831 assets — the 2026-09-22 note that it did was wrong. Weekly stats are
+  now the `stats_player` release's `stats_player_week_<season>.csv` (2020 on; `team` instead of
+  `recent_team`, `passing_interceptions` instead of `interceptions`, plus `opponent_team`). The
+  2026 file had weeks 1-2 on 2026-09-24; 713 rows matched to Sleeper players. The client reads
+  the new names and still accepts the old ones. The release endpoint lists every asset of this
+  release today (554); a release with more than GitHub lists at once would need paging.
 - **Route.** Identical to the injury report: the robots-disallowed `/releases/download/` path
   is never used; GitHub's REST API is used instead, and the redirect to
   `release-assets.githubusercontent.com` is followed and robots-checked hop by hop, never
@@ -172,4 +176,25 @@ Used by `src/ffa/push/ntfy.py`. Checked on 2026-09-23. Outbound only: we publish
 - **Duplicates.** ntfy has no idempotency key. Messages published with the same `X-Sequence-ID`
   replace each other on the phone (confirmed live, JSON publishing included), so a retried or
   repeated send shows as one notification.
+
+## FantasyCalc (trade values)
+
+Used by `src/ffa/data/fantasycalc.py` for the Trade Analyst. Checked on 2026-09-24.
+
+- **robots.txt.** `api.fantasycalc.com` has none (404: no rules). `fantasycalc.com/robots.txt`
+  disallows only `/league/` pages and draft ADP pages, which we never fetch. Requests still go
+  through `RobotsGate`.
+- **Terms of Use** (`fantasycalc.com/terms-of-usage`, effective 2024-02-24; the page renders in
+  JavaScript, so it was read from the site's bundle): non-commercial use is allowed; wherever the
+  data is shown, "FantasyCalc" must be credited near it with a link to fantasycalc.com; API
+  responses should be cached, ideally fetched once a day; and **only endpoints listed on the API
+  Docs page may be called** (others risk an IP ban). We call one documented endpoint,
+  `GET /values/current` (`isDynasty`, `numQbs`, `numTeams`, `ppr`, `tep`), cache it for 24 hours,
+  and credit "Trade values: FantasyCalc (fantasycalc.com)" next to every value in the email, with a
+  link. Message drafts to league-mates quote no values, so they carry no FantasyCalc data.
+- **API Docs** also ask that a *publicly facing* site or app using the data email them before
+  launch; this is a personal tool, not public.
+- **Data.** 198 players per format on 2026-09-24, each with a `sleeperId` (no name matching).
+  Draft picks are skipped. The TE-premium tiers (`te+`, `te++`) are undocumented; the mapping from
+  `bonus_rec_te` is an assumption stated in the module.
 

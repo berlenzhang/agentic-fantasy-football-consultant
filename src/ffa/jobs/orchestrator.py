@@ -8,9 +8,9 @@ Two triggers, matching the two kinds of cron entry (see .github/workflows/):
 
 * **morning** (once a day, 7am local): the job follows the local weekday during the season —
   Tuesday waiver prep (ranked claims with FAAB bids, QB/DEF/K streams, bye-week heads-ups and
-  reminders), Wednesday-Friday lock
-  reminder (Thursday games lock early), Monday
-  recap, daily otherwise. Out of season (preseason, offseason) it is always the plain daily.
+  reminders), Wednesday roster audit (weekly weakness report), Thursday trade ideas, a lock
+  reminder Wednesday through Friday (Thursday games lock early), Monday recap, daily otherwise.
+  Out of season (preseason, offseason) it is always the plain daily.
 * **poll** (every 15 minutes through Sunday and Monday games): the Sunday **pre-kickoff** run
   at about T-90 minutes for each kickoff slate, its **backup** 30 minutes later (only if the
   primary didn't succeed for every league), and optional **live leverage** while games are on.
@@ -42,6 +42,10 @@ Step = Literal[
     "waiver_agent",
     "byes",
     "roster_planner",
+    "audit",
+    "roster_auditor",
+    "trades",
+    "trade_analyst",
     "lock_list",
     "recap",
     "leverage",
@@ -51,7 +55,15 @@ Step = Literal[
     "push",
 ]
 AGENT_STEPS: frozenset[Step] = frozenset(
-    {"news_agent", "editor", "lineup_agent", "waiver_agent", "roster_planner"}
+    {
+        "news_agent",
+        "editor",
+        "lineup_agent",
+        "waiver_agent",
+        "roster_planner",
+        "roster_auditor",
+        "trade_analyst",
+    }
 )
 
 IN_SEASON = frozenset({"regular", "post"})
@@ -74,6 +86,8 @@ class JobType(StrEnum):
     DAILY = "daily"
     WAIVER_PREP = "waiver_prep"
     LOCK_REMINDER = "lock_reminder"
+    ROSTER_AUDIT = "roster_audit"  # Wednesday: the lock reminder plus the weekly roster audit
+    TRADE_IDEAS = "trade_ideas"  # Thursday: the lock reminder plus trade proposals
     PREGAME = "pregame"
     PREGAME_BACKUP = "pregame_backup"
     MONDAY_RECAP = "monday_recap"
@@ -108,6 +122,8 @@ STEPS: dict[JobType, frozenset[Step]] = {
     JobType.LIVE_LEVERAGE: frozenset({"leverage", "push"}),
 }
 STEPS[JobType.PREGAME_BACKUP] = STEPS[JobType.PREGAME]
+STEPS[JobType.ROSTER_AUDIT] = STEPS[JobType.LOCK_REMINDER] | {"audit", "roster_auditor"}
+STEPS[JobType.TRADE_IDEAS] = STEPS[JobType.LOCK_REMINDER] | {"trades", "trade_analyst"}
 
 
 @dataclass(frozen=True)
@@ -144,7 +160,11 @@ def plan_morning(now: datetime, *, timezone: str, state: NflState, games: Sequen
     weekday = now.astimezone(ZoneInfo(timezone)).strftime("%A")
     if weekday == "Tuesday":
         return Plan(JobType.WAIVER_PREP, season, week, "Tuesday: waiver prep")
-    if weekday in ("Wednesday", "Thursday", "Friday"):
+    if weekday == "Wednesday":
+        return Plan(JobType.ROSTER_AUDIT, season, week, "Wednesday: roster audit + lock reminder")
+    if weekday == "Thursday":
+        return Plan(JobType.TRADE_IDEAS, season, week, "Thursday: trade ideas + lock reminder")
+    if weekday == "Friday":
         return Plan(JobType.LOCK_REMINDER, season, week, f"{weekday}: lock reminder")
     if weekday == "Monday":
         recap_week = last_played_week(games, now) or week
