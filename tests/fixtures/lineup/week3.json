@@ -1,0 +1,107 @@
+{
+  "_comment": "Hand-built, not recorded: a fictional league shaped like Sleeper's own responses (League, Matchup, Player). Player names are placeholders. projected_points are already scored; residuals are per-position bootstrap pools.",
+  "league": {
+    "league_id": "900000000000000001",
+    "name": "Fixture League",
+    "season": "2026",
+    "status": "in_season",
+    "roster_positions": ["QB", "RB", "RB", "WR", "WR", "TE", "FLEX", "DEF", "BN", "BN", "BN", "BN", "BN", "BN"],
+    "scoring_settings": {"pass_yd": 0.04, "pass_td": 4, "rush_yd": 0.1, "rush_td": 6, "rec": 1, "rec_yd": 0.1, "rec_td": 6}
+  },
+  "week": 3,
+  "my_roster_id": 1,
+  "players": {
+    "m_qb1": {"player_id": "m_qb1", "full_name": "Mine QB One", "position": "QB", "team": "KC"},
+    "m_qb2": {"player_id": "m_qb2", "full_name": "Mine QB Two", "position": "QB", "team": "SEA"},
+    "m_rb1": {"player_id": "m_rb1", "full_name": "Mine RB One", "position": "RB", "team": "SF"},
+    "m_rb2": {"player_id": "m_rb2", "full_name": "Mine RB Two", "position": "RB", "team": "DET"},
+    "m_rb3": {"player_id": "m_rb3", "full_name": "Mine RB Three", "position": "RB", "team": "MIA"},
+    "m_wr1": {"player_id": "m_wr1", "full_name": "Mine WR One", "position": "WR", "team": "LAR"},
+    "m_wr2": {"player_id": "m_wr2", "full_name": "Mine WR Two", "position": "WR", "team": "CIN"},
+    "m_wr3": {"player_id": "m_wr3", "full_name": "Mine WR Three", "position": "WR", "team": "BUF"},
+    "m_wr4": {"player_id": "m_wr4", "full_name": "Mine WR Four", "position": "WR", "team": "GB"},
+    "m_wr5": {"player_id": "m_wr5", "full_name": "Mine WR Bye", "position": "WR", "team": "HOU"},
+    "m_te1": {"player_id": "m_te1", "full_name": "Mine TE One", "position": "TE", "team": "BAL"},
+    "m_te2": {"player_id": "m_te2", "full_name": "Mine TE Two", "position": "TE", "team": "NYJ"},
+    "SF": {"player_id": "SF", "first_name": "San Francisco", "last_name": "49ers", "position": "DEF", "team": "SF"},
+    "o_qb": {"player_id": "o_qb", "full_name": "Their QB", "position": "QB", "team": "PHI"},
+    "o_rb1": {"player_id": "o_rb1", "full_name": "Their RB One", "position": "RB", "team": "ATL"},
+    "o_rb2": {"player_id": "o_rb2", "full_name": "Their RB Out", "position": "RB", "team": "CHI", "injury_status": "Out"},
+    "o_rb3": {"player_id": "o_rb3", "full_name": "Their RB Three", "position": "RB", "team": "TEN"},
+    "o_wr1": {"player_id": "o_wr1", "full_name": "Their WR One", "position": "WR", "team": "MIN"},
+    "o_wr2": {"player_id": "o_wr2", "full_name": "Their WR Two", "position": "WR", "team": "DAL"},
+    "o_wr3": {"player_id": "o_wr3", "full_name": "Their WR Three", "position": "WR", "team": "TB"},
+    "o_wr4": {"player_id": "o_wr4", "full_name": "Their WR Bye", "position": "WR", "team": "HOU"},
+    "o_te": {"player_id": "o_te", "full_name": "Their TE", "position": "TE", "team": "LV"},
+    "DAL": {"player_id": "DAL", "first_name": "Dallas", "last_name": "Cowboys", "position": "DEF", "team": "DAL"},
+    "x_qb": {"player_id": "x_qb", "full_name": "Other QB", "position": "QB", "team": "NO"},
+    "y_qb": {"player_id": "y_qb", "full_name": "Another QB", "position": "QB", "team": "NE"}
+  },
+  "matchups": [
+    {
+      "roster_id": 1,
+      "matchup_id": 1,
+      "points": 0.0,
+      "starters": ["m_qb1", "m_rb1", "m_rb2", "m_wr1", "m_wr2", "m_te1", "m_wr3", "SF"],
+      "players": ["m_qb1", "m_qb2", "m_rb1", "m_rb2", "m_rb3", "m_wr1", "m_wr2", "m_wr3", "m_wr4", "m_wr5", "m_te1", "m_te2", "SF"],
+      "starters_points": [0, 0, 0, 0, 0, 0, 0, 0],
+      "players_points": {}
+    },
+    {
+      "roster_id": 2,
+      "matchup_id": 1,
+      "points": 0.0,
+      "starters": ["o_qb", "o_rb1", "o_rb2", "o_wr1", "o_wr2", "o_te", "0", "DAL"],
+      "players": ["o_qb", "o_rb1", "o_rb2", "o_rb3", "o_wr1", "o_wr2", "o_wr3", "o_wr4", "o_te", "DAL"],
+      "starters_points": [0, 0, 0, 0, 0, 0, 0, 0],
+      "players_points": {}
+    },
+    {
+      "roster_id": 3,
+      "matchup_id": 2,
+      "points": 0.0,
+      "starters": ["x_qb", "0", "0", "0", "0", "0", "0", "0"],
+      "players": ["x_qb"],
+      "starters_points": null,
+      "players_points": null
+    },
+    {
+      "roster_id": 4,
+      "matchup_id": 2,
+      "points": 0.0,
+      "starters": ["y_qb", "0", "0", "0", "0", "0", "0", "0"],
+      "players": ["y_qb"],
+      "starters_points": null,
+      "players_points": null
+    }
+  ],
+  "projected_points": {
+    "m_qb1": 22.0,
+    "m_qb2": 15.0,
+    "m_rb1": 17.0,
+    "m_rb2": 13.0,
+    "m_rb3": 9.0,
+    "m_wr1": 16.0,
+    "m_wr2": 14.0,
+    "m_wr3": 11.5,
+    "m_wr4": 8.0,
+    "m_te1": 9.5,
+    "m_te2": 6.0,
+    "o_qb": 20.0,
+    "o_rb1": 18.0,
+    "o_rb2": 12.0,
+    "o_rb3": 10.0,
+    "o_wr1": 15.0,
+    "o_wr2": 13.0,
+    "o_wr3": 11.0,
+    "o_te": 8.0,
+    "x_qb": 18.0,
+    "y_qb": 17.0
+  },
+  "residuals": {
+    "QB": [-9.0, -5.0, -2.0, 0.0, 1.0, 3.0, 6.0, 12.0],
+    "RB": [-8.0, -5.0, -3.0, -1.0, 0.0, 2.0, 5.0, 14.0],
+    "WR": [-8.0, -6.0, -3.0, -1.0, 0.0, 2.0, 6.0, 15.0],
+    "TE": [-5.0, -3.0, -2.0, 0.0, 0.0, 1.0, 3.0, 9.0]
+  }
+}

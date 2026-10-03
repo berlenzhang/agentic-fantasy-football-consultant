@@ -67,10 +67,18 @@ def sample_totals(players: Sequence[PlayerOutcome], n: int, rng: np.random.Gener
     Vectorized per player — each player's ``n`` draws come from a single ``rng.choice`` call —
     so the only Python-level loop is over players (a handful, for a lineup), never over ``n``.
     """
+    return sample_columns(players, n, rng).sum(axis=1)
+
+
+def sample_columns(
+    players: Sequence[PlayerOutcome], n: int, rng: np.random.Generator
+) -> np.ndarray:
+    """``n`` simulated outcomes per player, unsummed: shape ``(n, len(players))``, one column
+    per player in order. Summing any subset of columns gives that subset's totals over the
+    *same* simulated weeks — what lets :mod:`ffa.sim.scout` compare many lineups on common
+    random numbers instead of re-sampling each one."""
     if n <= 0:
         raise ValueError("n must be positive")
-    if not players:
-        return np.zeros(n)
     columns = np.empty((n, len(players)), dtype=np.float64)
     for i, player in enumerate(players):
         if player.actual_points is not None:
@@ -80,4 +88,4 @@ def sample_totals(players: Sequence[PlayerOutcome], n: int, rng: np.random.Gener
             columns[:, i] = player.mean + rng.choice(pool, size=n, replace=True)
         else:
             columns[:, i] = player.mean
-    return columns.sum(axis=1)
+    return columns

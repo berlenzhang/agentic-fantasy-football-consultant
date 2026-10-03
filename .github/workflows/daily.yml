@@ -1,26 +1,38 @@
 name: ffa daily digest
 
+# `ffa orchestrate --trigger morning` picks the day's job (src/ffa/jobs/orchestrator.py): daily,
+# Tuesday waiver prep, Wednesday-Friday lock reminder, or Monday recap. Game-day runs (Sunday
+# pre-kickoff and its backup, live leverage) and the transaction watch come from poll.yml.
+
 # Cron is UTC-only and has no idea about daylight saving. The two schedules below bracket a
-# 7:00am America/New_York target (the repo's default TIMEZONE — see .env.example) across both
-# of the UTC offsets that local time can be: EDT (UTC-4, most of the year) and EST (UTC-5, early
-# November to mid-March). Both fire every day; `ffa daily --if-local-time 07:00`
-# (src/ffa/jobs/schedule_gate.py) checks the *actual* local time in TIMEZONE at run time and
-# exits immediately — without touching Sleeper, without sending anything, without pinging
-# Healthchecks.io — on whichever firing isn't the real one today.
+# 7:00am America/Chicago target (the TIMEZONE secret) across both of the UTC offsets that local
+# time can be: CDT (UTC-5, most of the year) and CST (UTC-6, early November to mid-March). Both
+# fire every day; `--if-local-time 07:00` (src/ffa/jobs/schedule_gate.py) checks the *actual*
+# local time in TIMEZONE at run time and exits immediately — without touching Sleeper, without
+# sending anything, without pinging Healthchecks.io — outside the window.
+#
+# GitHub starts these scheduled runs late, in practice 3 to 6 hours late, so the window is
+# wide (--window-minutes 360) and both firings can land inside it on the same day.
+# --skip-if-succeeded-today makes whichever runs second a no-op for leagues already covered.
 #
 # If you change TIMEZONE in your secrets, update both `cron:` lines to that zone's 7:00am in
 # UTC, in both its standard and daylight forms, and update the `--if-local-time` value below
 # if you also want a different target hour.
 on:
   schedule:
-    - cron: "0 11 * * *" # 7:00am EDT (UTC-4)
-    - cron: "0 12 * * *" # 7:00am EST (UTC-5)
+    - cron: "0 12 * * *" # 7:00am CDT (UTC-5)
+    - cron: "0 13 * * *" # 7:00am CST (UTC-6)
   workflow_dispatch:
     inputs:
       dry_run:
         description: "Write the digest to out/ instead of sending it"
         type: boolean
         default: true
+
+# The persistence step pushes ffa.sqlite to the `state` branch; the repo's default token is
+# read-only, so without this every run fails with a 403 and the alert dedupe state is lost.
+permissions:
+  contents: write
 
 # Both this workflow and daily-backup.yml push to the `state` branch (see the persistence
 # step below); sharing one concurrency group serializes them so two runs never race to commit
@@ -67,20 +79,52 @@ jobs:
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
           HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
+          LINEUP_AGENT_MODEL: ${{ secrets.LINEUP_AGENT_MODEL }}
+          SCOUT_FAVORITE_THRESHOLD: ${{ secrets.SCOUT_FAVORITE_THRESHOLD }}
+          SCOUT_UNDERDOG_THRESHOLD: ${{ secrets.SCOUT_UNDERDOG_THRESHOLD }}
+          NTFY_SERVER: ${{ secrets.NTFY_SERVER }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+          POSTMARK_SERVER_TOKEN: ${{ secrets.POSTMARK_SERVER_TOKEN }}
+          POSTMARK_FROM: ${{ secrets.POSTMARK_FROM }}
+          FEEDBACK_NTFY_TOPIC: ${{ secrets.FEEDBACK_NTFY_TOPIC }}
+          LOG_FORMAT: json
+          LOG_LEVEL: INFO
+          LIVE_LEVERAGE: ${{ secrets.LIVE_LEVERAGE }}
+          TRADE_DEADLINE: ${{ secrets.TRADE_DEADLINE }}
+          WAIVER_RUN_TIME: ${{ secrets.WAIVER_RUN_TIME }}
+          WAIVER_AGENT_MODEL: ${{ secrets.WAIVER_AGENT_MODEL }}
+          LINEUP_CANDIDATES: ${{ secrets.LINEUP_CANDIDATES }}
+          LINEUP_CLOSE_CALL_GAP: ${{ secrets.LINEUP_CLOSE_CALL_GAP }}
+          LINEUP_TOSS_UP_GAP: ${{ secrets.LINEUP_TOSS_UP_GAP }}
+          RESEARCH_CONCURRENCY: ${{ secrets.RESEARCH_CONCURRENCY }}
+          RESEARCH_WAIVER_TARGETS: ${{ secrets.RESEARCH_WAIVER_TARGETS }}
+          SKEPTIC_ENABLED: ${{ secrets.SKEPTIC_ENABLED }}
+          SKEPTIC_MODEL: ${{ secrets.SKEPTIC_MODEL }}
+          FORECASTERS_ENABLED: ${{ secrets.FORECASTERS_ENABLED }}
+          FORECASTER_MODEL: ${{ secrets.FORECASTER_MODEL }}
+          TRADE_SIM_ENABLED: ${{ secrets.TRADE_SIM_ENABLED }}
+          TRADE_SIM_RUNS: ${{ secrets.TRADE_SIM_RUNS }}
+          TRADE_SIM_MODEL: ${{ secrets.TRADE_SIM_MODEL }}
+          ROSTER_AUDITOR_MODEL: ${{ secrets.ROSTER_AUDITOR_MODEL }}
+          ROSTER_PLANNER_MODEL: ${{ secrets.ROSTER_PLANNER_MODEL }}
+          ROS_PROJECTIONS_DIR: ${{ secrets.ROS_PROJECTIONS_DIR }}
+          TRADE_ANALYST_MODEL: ${{ secrets.TRADE_ANALYST_MODEL }}
+          UNTOUCHABLE_PLAYERS: ${{ secrets.UNTOUCHABLE_PLAYERS }}
           TIMEZONE: ${{ secrets.TIMEZONE }}
           DATA_DIR: ${{ github.workspace }}/state-data
         run: |
           set -e
           # A manual (workflow_dispatch) run always fires now, so it skips the DST gate.
           if [ "${{ github.event_name }}" = "schedule" ]; then
-            GATE="--if-local-time 07:00"
+            GATE="--if-local-time 07:00 --window-minutes 360"
           else
             GATE=""
           fi
           if [ "${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}" = "true" ]; then
-            uv run ffa daily $GATE --dry-run
+            uv run ffa orchestrate --trigger morning $GATE --skip-if-succeeded-today --dry-run
           else
-            uv run ffa daily $GATE
+            uv run ffa orchestrate --trigger morning $GATE --skip-if-succeeded-today
           fi
 
       # Runs even if the job above failed, so a partially-completed run's alert dedupe state

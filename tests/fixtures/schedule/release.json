@@ -1,0 +1,9 @@
+{
+  "assets": [
+    {
+      "name": "games.csv",
+      "url": "https://api.github.com/assets/games.csv",
+      "updated_at": "2026-09-23T04:47:06Z"
+    }
+  ]
+}

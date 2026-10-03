@@ -25,9 +25,16 @@ class DigestItem:
 
     headline: str  # one line, e.g. "Start Puka Nacua over Tyler Lockett"
     detail: str  # a sentence or two of why
-    sources: tuple[str, ...]  # citation URLs; never empty
+    # Citations; never empty. Usually URLs; a source with no URL (a projections file you
+    # imported, the simulation itself) is a plain label and is shown as text, not a link.
+    sources: tuple[str, ...]
     player: str | None = None
     team: str | None = None
+    # A flagged warning shown with the item, e.g. the Skeptic's veto or serious concern.
+    caveat: str | None = None
+    # Thumbs up/down links (jobs/feedback.py), set only when FEEDBACK_NTFY_TOPIC is.
+    feedback_up: str | None = None
+    feedback_down: str | None = None
 
     def __post_init__(self) -> None:
         if not self.sources:
@@ -56,6 +63,9 @@ class LeagueSection:
     # pipeline failed or a cost cap was hit): distinguishes a genuine "nothing to report"
     # from "we couldn't check." Shown in place of "No change from projections."
     agent_note: str | None = None
+    # Deterministic notices from code about what a job couldn't check (no projections imported
+    # yet, a weather source down). Shown under the status line.
+    notes: tuple[str, ...] = ()
 
     @property
     def has_items(self) -> bool:

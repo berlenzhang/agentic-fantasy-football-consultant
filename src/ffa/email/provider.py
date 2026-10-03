@@ -39,6 +39,7 @@ class OutboundEmail:
 class SendResult:
     provider: str
     reference: str  # the provider's message id, or where a dry run wrote the message
+    failed: tuple[str, ...] = ()  # providers that failed before this one delivered (fallback)
 
 
 class EmailProvider(Protocol):

@@ -105,7 +105,7 @@ def test_items_are_ordered_by_rank_most_urgent_first_regardless_of_input_order()
             tool_response(
                 {
                     "item_ids": [0, 1],
-                    "headlines": ["Second thing", "Most urgent thing"],
+                    "headlines": ["Second: Nacua", "Most urgent: McCaffrey"],
                     "details": ["d1", "d2"],
                     "ranks": [2, 1],  # item 1 (index 1) is most urgent
                 }
@@ -113,12 +113,12 @@ def test_items_are_ordered_by_rank_most_urgent_first_regardless_of_input_order()
         ]
     )
     action_needed, _watch = edit_digest(client, "claude-opus-5", items, PLAYERS)
-    assert [i.headline for i in action_needed] == ["Most urgent thing", "Second thing"]
+    assert [i.headline for i in action_needed] == ["Most urgent: McCaffrey", "Second: Nacua"]
 
 
 def test_a_headline_over_the_limit_is_truncated() -> None:
     items = [classified("1", "act_now")]
-    long_headline = "x" * (HEADLINE_MAX_CHARS + 50)
+    long_headline = "Nacua " + "x" * HEADLINE_MAX_CHARS
     client, _ = client_with(
         [
             tool_response(
@@ -139,3 +139,62 @@ def test_missing_coverage_is_retried_then_raises() -> None:
     with pytest.raises(AgentError, match="must cover exactly"):
         edit_digest(client, "claude-opus-5", items, PLAYERS)
     assert len(messages.calls) == 2
+
+
+def test_a_write_up_swapped_onto_another_items_player_is_retried() -> None:
+    # Live, the Editor once wrote item 1's text under id 0 and vice versa: a valid permutation
+    # that labeled each headline with the other player and source.
+    items = [classified("1", "monitor"), classified("2", "monitor", url="https://example.com/b")]
+    swapped = tool_response(
+        {
+            "item_ids": [0, 1],
+            "headlines": ["Watch McCaffrey", "Watch Nacua"],
+            "details": ["d", "d"],
+            "ranks": [1, 2],
+        }
+    )
+    fixed = tool_response(
+        {
+            "item_ids": [0, 1],
+            "headlines": ["Watch Nacua", "Watch McCaffrey"],
+            "details": ["d", "d"],
+            "ranks": [1, 2],
+        }
+    )
+    client, messages = client_with([swapped, fixed])
+    _action_needed, watch = edit_digest(client, "claude-opus-5", items, PLAYERS)
+    assert len(messages.calls) == 2
+    assert [(i.headline, i.player, i.sources) for i in watch] == [
+        ("Watch Nacua", "Puka Nacua", ("https://example.com/a",)),
+        ("Watch McCaffrey", "Christian McCaffrey", ("https://example.com/b",)),
+    ]
+
+
+def test_a_write_up_that_never_names_its_player_raises_after_the_retry() -> None:
+    items = [classified("1", "act_now")]
+    bad = tool_response(
+        {"item_ids": [0], "headlines": ["Start him"], "details": ["d"], "ranks": [1]}
+    )
+    client, messages = client_with([bad, bad])
+    with pytest.raises(AgentError, match="does not name Nacua"):
+        edit_digest(client, "claude-opus-5", items, PLAYERS)
+    assert len(messages.calls) == 2
+
+
+def test_a_defense_or_unknown_player_is_not_name_checked() -> None:
+    players = {"CLE": Player(player_id="CLE", position="DEF", team="CLE")}
+    items = [classified("CLE", "monitor"), classified("999", "monitor")]
+    client, _ = client_with(
+        [
+            tool_response(
+                {
+                    "item_ids": [0, 1],
+                    "headlines": ["Browns D faces a backup", "Unknown"],
+                    "details": ["d", "d"],
+                    "ranks": [1, 2],
+                }
+            )
+        ]
+    )
+    _action_needed, watch = edit_digest(client, "claude-opus-5", items, players)
+    assert len(watch) == 2

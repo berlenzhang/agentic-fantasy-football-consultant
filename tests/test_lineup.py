@@ -5,7 +5,13 @@ import numpy as np
 import pytest
 
 from ffa.sim.distributions import PlayerOutcome
-from ffa.sim.lineup import RosterCandidate, optimize_lineup
+from ffa.sim.lineup import (
+    RosterCandidate,
+    enumerate_lineups,
+    is_legal_lineup,
+    optimize_lineup,
+    seat_lineup,
+)
 
 
 def candidate(player_id: str, position: str, mean: float, **kwargs: object) -> RosterCandidate:
@@ -186,3 +192,57 @@ def test_locked_slots_are_never_touched_by_the_win_prob_search() -> None:
     )
     assigned = {a.slot: a.player_id for a in result.assignments}
     assert assigned == {"RB": "locked_rb"}
+
+
+# -- legality and candidate enumeration ----------------------------------------------------
+
+
+def test_legality_needs_a_slot_for_every_starter() -> None:
+    slots = ["QB", "RB", "FLEX"]
+    assert is_legal_lineup({"qb": "QB", "rb": "RB", "wr": "WR"}, slots)
+    assert is_legal_lineup({"qb": "QB"}, slots)  # empty slots are allowed
+    assert not is_legal_lineup({"qb1": "QB", "qb2": "QB"}, slots)  # no second QB-eligible slot
+    assert not is_legal_lineup({"a": "RB", "b": "RB", "c": "RB", "d": "RB"}, slots)
+
+
+def test_seating_respects_locks_and_availability() -> None:
+    roster = [
+        candidate("rb1", "RB", 10.0, locked=True, locked_slot="RB"),
+        candidate("rb2", "RB", 9.0),
+        candidate("out", "WR", 20.0, available=False),
+        candidate("played_on_bench", "WR", 8.0, locked=True),
+    ]
+    seated = seat_lineup({"rb1", "rb2"}, roster, ["RB", "FLEX"])
+    assert seated is not None
+    assert {(a.slot, a.player_id) for a in seated} == {("RB", "rb1"), ("FLEX", "rb2")}
+    assert seat_lineup({"rb2"}, roster, ["RB", "FLEX"]) is None  # a locked starter left out
+    assert seat_lineup({"rb1", "out"}, roster, ["RB", "FLEX"]) is None
+    assert seat_lineup({"rb1", "played_on_bench"}, roster, ["RB", "FLEX"]) is None
+    assert seat_lineup({"rb1", "nobody"}, roster, ["RB", "FLEX"]) is None
+
+
+def test_enumeration_starts_with_the_ev_optimum_and_reseats_flex_to_fit_swaps() -> None:
+    roster = [
+        candidate("rb1", "RB", 15.0),
+        candidate("wr1", "WR", 12.0),
+        candidate("rb2", "RB", 10.0),
+        candidate("te1", "TE", 4.0),
+    ]
+    lineups = enumerate_lineups(roster, ["RB", "FLEX"], max_swaps=1)
+    starters = [frozenset(a.player_id for a in lineup) for lineup in lineups]
+    assert starters[0] == {"rb1", "wr1"}
+    # benching rb1 for rb2 only fits because nothing forces rb1's old slot to stay an RB's
+    assert {"rb2", "wr1"} in starters
+    assert {"rb1", "rb2"} in starters and {"rb1", "te1"} in starters
+    assert {"wr1", "te1"} not in starters  # the RB slot would be left without an RB
+    assert len(starters) == len(set(starters))
+
+
+def test_enumeration_never_moves_a_locked_player() -> None:
+    roster = [
+        candidate("locked", "RB", 1.0, locked=True, locked_slot="RB", actual_points=1.0),
+        candidate("rb2", "RB", 20.0),
+        candidate("wr1", "WR", 10.0),
+    ]
+    for lineup in enumerate_lineups(roster, ["RB", "FLEX"]):
+        assert ("RB", "locked") in {(a.slot, a.player_id) for a in lineup}

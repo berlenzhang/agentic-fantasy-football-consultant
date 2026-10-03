@@ -48,6 +48,10 @@ _HEADER_ALIASES: Mapping[str, str] = {
 
 _REQUIRED_COLUMNS = frozenset({"player", "pos"})
 
+# Team defenses go by several names in exports; Sleeper calls the position DEF. A DEF or K row
+# carries only the source's own `proj_pts`: nothing here scores defense or kicker stats.
+_DEFENSE_SPELLINGS: Mapping[str, str] = {"DST": "DEF", "D/ST": "DEF", "DEF": "DEF"}
+
 
 def _blank_to_zero(value: Any) -> Any:
     if isinstance(value, str) and not value.strip():
@@ -149,10 +153,14 @@ class CsvProjectionSource:
         items: list[ProjectedStatLine] = []
         unmatched: list[UnmatchedProjectionRow] = []
         for parsed in outcome.items:
-            hints = PlayerHints(
-                name=parsed.player, team=normalize_team(parsed.team), position=parsed.pos
-            )
-            match_outcome = self._matcher.match_hints(hints)
+            position = _DEFENSE_SPELLINGS.get(parsed.pos.upper(), parsed.pos.upper())
+            if position == "DEF":
+                match_outcome = self._matcher.match_defense(parsed.team or parsed.player)
+            else:
+                hints = PlayerHints(
+                    name=parsed.player, team=normalize_team(parsed.team), position=position
+                )
+                match_outcome = self._matcher.match_hints(hints)
             row_summary = {"player": parsed.player, "team": parsed.team or "", "pos": parsed.pos}
             best = match_outcome.matches[0] if match_outcome.matches else None
             if best is not None and best.confidence >= self._min_confidence:

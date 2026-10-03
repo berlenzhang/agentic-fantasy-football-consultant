@@ -1,0 +1,61 @@
+{
+  "latitude": 44.50524,
+  "longitude": -88.049416,
+  "generationtime_ms": 0.2053976058959961,
+  "utc_offset_seconds": 0,
+  "timezone": "GMT",
+  "timezone_abbreviation": "GMT",
+  "elevation": 190.0,
+  "hourly_units": {
+    "time": "iso8601",
+    "temperature_2m": "\u00b0F",
+    "precipitation_probability": "%",
+    "precipitation": "inch",
+    "wind_speed_10m": "mp/h",
+    "wind_gusts_10m": "mp/h"
+  },
+  "hourly": {
+    "time": [
+      "2026-09-25T00:00",
+      "2026-09-25T01:00",
+      "2026-09-25T02:00",
+      "2026-09-25T03:00",
+      "2026-09-25T04:00"
+    ],
+    "temperature_2m": [
+      59.2,
+      58.3,
+      57.4,
+      57.2,
+      56.2
+    ],
+    "precipitation_probability": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "precipitation": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "wind_speed_10m": [
+      3.4,
+      4.9,
+      5.3,
+      4.7,
+      2.3
+    ],
+    "wind_gusts_10m": [
+      3.6,
+      5.4,
+      6.3,
+      6.3,
+      2.7
+    ]
+  }
+}

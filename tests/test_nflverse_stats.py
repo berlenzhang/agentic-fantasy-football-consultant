@@ -1,5 +1,6 @@
 """NflverseStatsSource: same GitHub-releases plumbing as nflverse_injuries.py, applied to the
-``player_stats`` release tag, plus matching and the regular-season/skill-position filter."""
+``stats_player`` release tag (``stats_player_week_<season>.csv``), plus matching and the
+regular-season/skill-position filter."""
 
 import json
 from collections.abc import Callable
@@ -17,15 +18,17 @@ from ffa.sleeper.models import Player
 
 Factory = Callable[..., HttpClient]
 
-RELEASE_API = "https://api.github.com/repos/nflverse/nflverse-data/releases/tags/player_stats"
+RELEASE_API = "https://api.github.com/repos/nflverse/nflverse-data/releases/tags/stats_player"
 ASSET_API = "https://api.github.com/repos/nflverse/nflverse-data/releases/assets/900000001"
-SIGNED_CSV = "https://release-assets.githubusercontent.com/signed/player_stats_2026.csv?sig=xyz"
+SIGNED_CSV = (
+    "https://release-assets.githubusercontent.com/signed/stats_player_week_2026.csv?sig=xyz"
+)
 
 RELEASE_JSON = json.dumps(
     {
         "assets": [
             {
-                "name": "player_stats_2026.csv",
+                "name": "stats_player_week_2026.csv",
                 "url": ASSET_API,
                 "updated_at": "2026-09-21T06:01:13Z",
             }
@@ -34,8 +37,8 @@ RELEASE_JSON = json.dumps(
 )
 
 HEADER = (
-    "player_id,player_display_name,position,recent_team,season_type,week,"
-    "completions,attempts,passing_yards,passing_tds,interceptions,passing_2pt_conversions,"
+    "player_id,player_display_name,position,team,opponent_team,season_type,week,"
+    "completions,attempts,passing_yards,passing_tds,passing_interceptions,passing_2pt_conversions,"
     "carries,rushing_yards,rushing_tds,rushing_2pt_conversions,rushing_fumbles_lost,"
     "receptions,targets,receiving_yards,receiving_tds,receiving_2pt_conversions,"
     "receiving_fumbles_lost,sack_fumbles_lost\n"
@@ -48,6 +51,7 @@ def row(
     name: str,
     position: str,
     team: str,
+    opponent: str = "DET",
     season_type: str = "REG",
     week: int = 3,
     completions: str = "0",
@@ -70,7 +74,7 @@ def row(
     sack_fum_lost: str = "0",
 ) -> str:
     return (
-        f"{player_id},{name},{position},{team},{season_type},{week},"
+        f"{player_id},{name},{position},{team},{opponent},{season_type},{week},"
         f"{completions},{attempts},{passing_yards},{passing_tds},{interceptions},{passing_2pt},"
         f"{carries},{rushing_yards},{rushing_tds},{rushing_2pt},{rushing_fum_lost},"
         f"{receptions},{targets},{receiving_yards},{receiving_tds},{receiving_2pt},"
@@ -252,5 +256,23 @@ def test_the_signed_url_is_not_what_gets_cached(
 def test_a_season_with_no_file_yet_is_a_clear_source_error(
     news_http_factory: Factory, matcher: Matcher
 ) -> None:
-    with pytest.raises(SourceError, match=r"player_stats_2027\.csv"):
+    with pytest.raises(SourceError, match=r"stats_player_week_2027\.csv"):
         NflverseStatsSource(news_http_factory(), matcher, season=2027).fetch()
+
+
+def test_the_opponent_is_kept_and_the_old_column_names_still_read(
+    source: NflverseStatsSource, news_server: NewsServer
+) -> None:
+    news_server.route(
+        SIGNED_CSV, HEADER + row(name="Justin Jefferson", position="WR", team="MIN", opponent="LA")
+    )
+    [actual] = source.fetch()
+    assert (actual.team, actual.opponent) == ("MIN", "LAR")  # nflverse's LA is Sleeper's LAR
+    old = HEADER.replace(",team,", ",recent_team,").replace(
+        "passing_interceptions", "interceptions"
+    )
+    news_server.route(
+        SIGNED_CSV, old + row(name="Josh Allen", position="QB", team="BUF", interceptions="2")
+    )
+    [allen] = NflverseStatsSource(source._http, source._matcher, season=2026).fetch()
+    assert allen.team == "BUF" and allen.stats.pass_int == 2

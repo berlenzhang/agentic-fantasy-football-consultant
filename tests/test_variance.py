@@ -11,8 +11,8 @@ from ffa.sim.variance import (
     POSITION_POOLED_TIER,
     _finalize_buckets,
     _rb_role,
-    _tier_for,
     compute_distribution_params,
+    tier_for,
 )
 
 
@@ -25,17 +25,17 @@ def actual(player_id: str, week: int, position: str, **stats: float) -> WeeklyAc
 # -- tier cutoffs ------------------------------------------------------------------------------
 
 
-def test_tier_for_applies_the_documented_rank_cutoffs() -> None:
-    assert _tier_for("WR", 1) == "WR1"
-    assert _tier_for("WR", 12) == "WR1"
-    assert _tier_for("WR", 13) == "WR2"
-    assert _tier_for("WR", 36) == "WR3"
-    assert _tier_for("WR", 37) == "WR4+"
-    assert _tier_for("QB", 24) == "QB2"
-    assert _tier_for("QB", 25) == "QB3+"
-    assert _tier_for("TE", 8) == "TE1"
-    assert _tier_for("TE", 9) == "TE2"
-    assert _tier_for("TE", 17) == "TE3+"
+def testtier_for_applies_the_documented_rank_cutoffs() -> None:
+    assert tier_for("WR", 1) == "WR1"
+    assert tier_for("WR", 12) == "WR1"
+    assert tier_for("WR", 13) == "WR2"
+    assert tier_for("WR", 36) == "WR3"
+    assert tier_for("WR", 37) == "WR4+"
+    assert tier_for("QB", 24) == "QB2"
+    assert tier_for("QB", 25) == "QB3+"
+    assert tier_for("TE", 8) == "TE1"
+    assert tier_for("TE", 9) == "TE2"
+    assert tier_for("TE", 17) == "TE3+"
 
 
 # -- RB role split -----------------------------------------------------------------------------

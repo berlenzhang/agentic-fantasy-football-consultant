@@ -3,7 +3,8 @@
 import json
 import os
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -12,11 +13,16 @@ import pytest
 
 from ffa.cache import DiskCache
 from ffa.config import get_settings
+from ffa.data.schedule import Game
 from ffa.http import HttpClient
 from ffa.sleeper import SleeperClient
+from ffa.sleeper.models import League, Matchup, Player
 
 FIXTURES = Path(__file__).parent / "fixtures" / "sleeper"
 NEWS_FIXTURES = Path(__file__).parent / "fixtures" / "news"
+LINEUP_FIXTURES = Path(__file__).parent / "fixtures" / "lineup"
+SCHEDULE_FIXTURES = Path(__file__).parent / "fixtures" / "schedule"
+WEATHER_FIXTURES = Path(__file__).parent / "fixtures" / "weather"
 LEAGUE_ID = "289646328504385536"
 MANAGER1_ID = "000000000000000001"
 
@@ -25,10 +31,43 @@ SETTINGS_ENV = [
     "SLEEPER_LEAGUE_IDS",
     "ANTHROPIC_API_KEY",
     "NEWS_AGENT_MODEL",
+    "RESEARCH_CONCURRENCY",
+    "RESEARCH_WAIVER_TARGETS",
+    "SKEPTIC_ENABLED",
+    "SKEPTIC_MODEL",
+    "FORECASTERS_ENABLED",
+    "FORECASTER_MODEL",
+    "TRADE_SIM_ENABLED",
+    "TRADE_SIM_RUNS",
+    "TRADE_SIM_MODEL",
     "EDITOR_AGENT_MODEL",
+    "LINEUP_AGENT_MODEL",
+    "WAIVER_AGENT_MODEL",
+    "ROSTER_PLANNER_MODEL",
+    "ROSTER_AUDITOR_MODEL",
+    "TRADE_ANALYST_MODEL",
+    "UNTOUCHABLE_PLAYERS",
+    "WAIVER_RUN_TIME",
+    "TRADE_DEADLINE",
+    "ROS_PROJECTIONS_DIR",
     "DAILY_COST_CAP_USD",
+    "SCOUT_FAVORITE_THRESHOLD",
+    "SCOUT_UNDERDOG_THRESHOLD",
+    "LINEUP_CANDIDATES",
+    "LINEUP_TOSS_UP_GAP",
+    "LINEUP_CLOSE_CALL_GAP",
     "RESEND_API_KEY",
     "HEALTHCHECK_URL",
+    "NTFY_SERVER",
+    "NTFY_TOPIC",
+    "NTFY_TOKEN",
+    "POSTMARK_SERVER_TOKEN",
+    "POSTMARK_FROM",
+    "FEEDBACK_NTFY_TOPIC",
+    "LOG_FORMAT",
+    "LOG_LEVEL",
+    "PREFERENCES_FILE",
+    "LIVE_LEVERAGE",
     "EMAIL_TO",
     "EMAIL_FROM",
     "TIMEZONE",
@@ -224,3 +263,45 @@ def news_http_factory(news_server: NewsServer, clock: FakeClock) -> Callable[...
         )
 
     return build
+
+
+@dataclass(frozen=True)
+class LineupScenario:
+    """``tests/fixtures/lineup/week3.json``: one fictional league's week, for the Matchup
+    Scout and the Lineup agent."""
+
+    league: League
+    week: int
+    my_roster_id: int
+    players: Mapping[str, Player]
+    matchups: Sequence[Matchup]
+    points: Mapping[str, float]
+    residuals: Mapping[str, tuple[float, ...]]
+
+
+@pytest.fixture
+def lineup_scenario() -> LineupScenario:
+    raw = json.loads((LINEUP_FIXTURES / "week3.json").read_text())
+    players = {pid: Player.model_validate(p) for pid, p in raw["players"].items()}
+    by_position = {pos: tuple(pool) for pos, pool in raw["residuals"].items()}
+    return LineupScenario(
+        league=League.model_validate(raw["league"]),
+        week=raw["week"],
+        my_roster_id=raw["my_roster_id"],
+        players=players,
+        matchups=[Matchup.model_validate(m) for m in raw["matchups"]],
+        points=raw["projected_points"],
+        residuals={
+            pid: by_position[players[pid].position or ""] for pid in raw["projected_points"]
+        },
+    )
+
+
+def load_games(season: int = 2026) -> list[Game]:
+    """The recorded nflverse schedule excerpt: 2026 weeks 3-4 (and one 2025 game)."""
+    import csv
+
+    from ffa.data.schedule import parse_games
+
+    with (SCHEDULE_FIXTURES / "games.csv").open(encoding="utf-8") as fh:
+        return parse_games(csv.DictReader(fh), season=season)
