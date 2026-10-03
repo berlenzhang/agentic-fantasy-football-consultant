@@ -15,14 +15,19 @@ name: ffa daily digest (backup)
 # run every day only once and skip the backup entirely.
 on:
   schedule:
-    - cron: "0 13 * * *" # 9:00am EDT (UTC-4)
-    - cron: "0 14 * * *" # 9:00am EST (UTC-5)
+    - cron: "0 14 * * *" # 9:00am CDT (UTC-5)
+    - cron: "0 15 * * *" # 9:00am CST (UTC-6)
   workflow_dispatch:
     inputs:
       dry_run:
         description: "Write the digest to out/ instead of sending it"
         type: boolean
         default: true
+
+# The persistence step pushes ffa.sqlite to the `state` branch; the repo's default token is
+# read-only, so without this every run fails with a 403 and the alert dedupe state is lost.
+permissions:
+  contents: write
 
 concurrency:
   group: ffa-state
@@ -100,7 +105,7 @@ jobs:
         run: |
           set -e
           if [ "${{ github.event_name }}" = "schedule" ]; then
-            GATE="--if-local-time 09:00"
+            GATE="--if-local-time 09:00 --window-minutes 360"
           else
             GATE=""
           fi

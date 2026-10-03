@@ -36,8 +36,12 @@ SYSTEM_PROMPT = (
     "- a rank: an integer where 1 is the most urgent across everything you were given, "
     "no two items sharing the same fantasy relevance should tie unless they really are "
     "equally urgent\n"
-    "Cover every item you were given; do not skip or merge any."
+    "Cover every item you were given; do not skip or merge any. Each item's headline or "
+    "detail must name that item's own player: write each item from its own block only."
 )
+
+# Name suffixes that are never how a write-up refers to a player.
+_NAME_SUFFIXES = {"jr", "jr.", "sr", "sr.", "ii", "iii", "iv", "v"}
 
 
 class EditorResult(BaseModel):
@@ -80,7 +84,7 @@ def edit_digest(
         user=_prompt(items, players),
         output_model=EditorResult,
         max_tokens=4096,
-        extra_check=lambda r: _check_coverage(r, len(items)),
+        extra_check=lambda r: _check_result(r, items, players),
     )
     ranked = sorted(
         zip(result.item_ids, result.headlines, result.details, result.ranks, strict=True),
@@ -102,6 +106,13 @@ def edit_digest(
     return action_needed, watch
 
 
+def _check_result(
+    result: EditorResult, items: Sequence[ClassifiedNews], players: dict[str, Player]
+) -> None:
+    _check_coverage(result, len(items))
+    _check_players_named(result, items, players)
+
+
 def _check_coverage(result: EditorResult, count: int) -> None:
     got, want = set(result.item_ids), set(range(count))
     if got != want or len(result.item_ids) != len(got):
@@ -116,6 +127,41 @@ def _check_coverage(result: EditorResult, count: int) -> None:
         raise ValueError(
             f"item_ids must cover exactly 0..{count - 1} once each: {'; '.join(problems)}"
         )
+
+
+def _check_players_named(
+    result: EditorResult, items: Sequence[ClassifiedNews], players: dict[str, Player]
+) -> None:
+    """Each write-up must name its own item's player.
+
+    The answer is parallel arrays, so a model can write one item's text under another
+    item's id: a valid permutation that pairs a headline with the wrong player and source
+    (rule 4). Code then labels it with the id's player, so the mismatch has to be caught here.
+    """
+    problems = []
+    for item_id, headline, detail in zip(
+        result.item_ids, result.headlines, result.details, strict=True
+    ):
+        surname = _surname(players.get(items[item_id].item.player_id))
+        if surname is None:
+            continue
+        if surname.casefold() not in f"{headline} {detail}".casefold():
+            problems.append(f"item {item_id} does not name {surname}")
+    if problems:
+        raise ValueError(
+            "each item's headline or detail must be about that item's own player: "
+            + "; ".join(problems)
+        )
+
+
+def _surname(player: Player | None) -> str | None:
+    """The name a write-up has to contain, or ``None`` when there is nothing to check."""
+    if player is None:
+        return None
+    if player.last_name:
+        return player.last_name
+    words = [w for w in (player.full_name or "").split() if w.casefold() not in _NAME_SUFFIXES]
+    return words[-1] if len(words) > 1 else None
 
 
 def _prompt(items: Sequence[ClassifiedNews], players: dict[str, Player]) -> str:

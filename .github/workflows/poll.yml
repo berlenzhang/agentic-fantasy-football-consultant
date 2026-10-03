@@ -46,6 +46,11 @@ on:
         type: boolean
         default: true
 
+# The persistence step pushes ffa.sqlite to the `state` branch; the repo's default token is
+# read-only, so without this every run fails with a 403 and the alert dedupe state is lost.
+permissions:
+  contents: write
+
 concurrency:
   group: ffa-state
   cancel-in-progress: false
