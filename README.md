@@ -139,8 +139,9 @@ Actions cron jobs — no server to run yourself. Add `NTFY_TOPIC` (and optionall
 `LIVE_LEVERAGE`) as repository secrets for pushes.
 
 **Projections on Actions.** The lineup steps read `PROJECTIONS_DIR` (default
-`data/projections/`), whose CSVs are gitignored, so a runner has none unless you arrange it.
-Without them, each league's section says the lineup wasn't checked.
+`data/projections/`) from the checkout, so commit each week's CSVs there and delete last
+week's: every CSV in the directory is read as the current week's. Without them, each league's
+section says the lineup wasn't checked.
 
 **Daylight saving.** GitHub Actions cron is UTC-only, so each workflow schedules *two* UTC
 times a DST-shift apart (e.g. 11:00 and 12:00 UTC for a 7:00am `America/New_York` target) and

@@ -178,6 +178,8 @@ categories — never a fantasy-point total; rule 2 needs the full line, not just
 - `ffa.data.csv_projections` is the only source so far: it scans `PROJECTIONS_DIR`
   (`data/projections/`; see that directory's `README.md` for the expected columns) for
   hand-dropped consensus CSVs. No scraper or paid API — CSV only, ask before adding either.
+  The CSVs are committed (private repo) so Actions runs have them; every CSV in the directory
+  is read as the current week's, so last week's must be deleted when this week's are added.
 - Column-validated with `validate.gate.parse_leniently`; a row matched to a Sleeper player via
   `Matcher.match_hints` (`data/matching.py`) that can't be placed is kept and logged on
   `ffa.projections.unmatched`, never dropped, same as news.
