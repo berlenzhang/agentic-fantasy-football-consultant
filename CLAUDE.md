@@ -121,6 +121,9 @@ Verified against the live API, not just the docs (`src/ffa/sleeper/`):
 `ffa.store.StateStore` is durable state in SQLite at `Settings.state_db_path`
 (`DATA_DIR`, default `~/.local/share/ffa/ffa.sqlite`). It is **not** the cache: deleting it
 forgets which alerts were sent, so the next run re-sends them.
+In Actions it lives on the `state` branch, gpg-encrypted (`ffa.sqlite.gpg`, key in the
+`STATE_ENCRYPTION_KEY` secret) because the repo is public: it names league mates and their moves.
+Never commit it unencrypted.
 
 - Schema changes are new files in `src/ffa/store/migrations/`, named `NNNN_name.sql`, with
   no gaps. **Never edit a migration that has been applied anywhere**; the runner refuses

@@ -46,10 +46,11 @@ week's. Columns: `data/projections/README.md`.
   hours later, only for leagues that didn't succeed), `poll.yml` (transaction watch, Sunday
   pre-kickoff). Changing `TIMEZONE` means updating the `cron:` lines.
 - Secrets: `SLEEPER_USERNAME`, `SLEEPER_LEAGUE_IDS`, `ANTHROPIC_API_KEY`, `RESEND_API_KEY`,
-  `EMAIL_TO`, `HEALTHCHECK_URL`, `TIMEZONE`; optionally `NTFY_TOPIC`, `NTFY_TOKEN`,
+  `EMAIL_TO`, `HEALTHCHECK_URL`, `TIMEZONE`, `STATE_ENCRYPTION_KEY`; optionally `NTFY_TOPIC`, `NTFY_TOKEN`,
   `LIVE_LEVERAGE`.
-- State (`ffa.sqlite`: alerts sent, run history) lives on the `state` branch, restored and
-  pushed back on every run. Losing it re-sends old alerts.
+- State (`ffa.sqlite`: alerts sent, run history, league mates' moves) lives on the `state`
+  branch as `ffa.sqlite.gpg`, encrypted with `STATE_ENCRYPTION_KEY`, decrypted and pushed back
+  on every run. Losing it (or the key) re-sends old alerts.
 
 ## Pending trade proposals
 
