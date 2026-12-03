@@ -46,10 +46,14 @@ class RssSource:
         body = self._http.get_bytes(
             self._feed.url, headers={"Accept": _ACCEPT}, ttl=TTL, max_redirects=3
         )
+        # An empty 200 is a failure too. feedparser leaves `version` out entirely for one, so
+        # reading it as an attribute would raise AttributeError instead of a SourceError.
+        if not body.strip():
+            raise SourceError(f"{self._feed.url} returned an empty response")
         parsed = feedparser.parse(body)
         # An empty `version` means feedparser found no feed at all: an HTML error page, a login
         # wall, a captcha. That is a failure, not a quiet feed with nothing new in it.
-        if not parsed.version or (parsed.bozo and not parsed.entries):
+        if not parsed.get("version") or (parsed.bozo and not parsed.entries):
             problem = parsed.get("bozo_exception") or "the response is not RSS or Atom"
             raise SourceError(f"{self._feed.url} is not a readable feed: {problem}")
 

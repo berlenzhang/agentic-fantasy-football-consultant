@@ -210,6 +210,13 @@ def test_something_that_is_not_a_feed_is_a_source_error(
         RssSource(feed("https://x.test/f"), http).fetch(now=NOW)
 
 
+def test_an_empty_response_is_a_source_error(http: HttpClient, news_server: NewsServer) -> None:
+    # ESPN once answered 200 with no body; feedparser then has no `version` at all.
+    news_server.route("https://x.test/f", "")
+    with pytest.raises(SourceError, match="empty response"):
+        RssSource(feed("https://x.test/f"), http).fetch(now=NOW)
+
+
 def test_a_valid_feed_with_no_items_is_empty_not_an_error(
     http: HttpClient, news_server: NewsServer
 ) -> None:

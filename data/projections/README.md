@@ -1,8 +1,12 @@
 # Weekly projection CSVs
 
 `ffa import-projections` scans this directory (configurable via `PROJECTIONS_DIR`) for
-`*.csv` files and imports each one. Real exports you drop here are gitignored — only this
-README is committed.
+`*.csv` files and imports each one. Commit the CSVs (the repo is private): it's how scheduled
+GitHub runs get projections.
+
+**Replace them every week.** Every CSV in this directory is read as the *current* week's
+projections; nothing in a file says which week it's for. Delete last week's files when you add
+this week's, or last week's numbers will be used again without any warning.
 
 ## Expected columns
 
@@ -33,7 +37,7 @@ Waiver values need rest-of-season projections: drop a consensus ROS export in
 `data/projections/ros/` (configurable via `ROS_PROJECTIONS_DIR`), same columns, with each stat
 being the player's **total from this week through the end of the regular season**. Those
 totals are spread evenly over the player's team's remaining games (byes from the schedule).
-Replace the file each week; like the weekly CSVs, these are gitignored.
+Replace the file each week and commit it, like the weekly CSVs.
 
 ## Example
 

@@ -131,9 +131,9 @@ jobs:
             uv run ffa orchestrate --trigger poll
           fi
 
-      # Projections: the lineup steps read PROJECTIONS_DIR (default data/projections/), whose
-      # CSVs are gitignored, so a runner has none unless you provide them. Without them each
-      # league's section says "No projections imported for week N" and the lineup isn't checked.
+      # Projections: the lineup steps read PROJECTIONS_DIR (default data/projections/) from the
+      # checkout, where this week's CSVs are committed. Without them each league's section says
+      # "No projections imported for week N" and the lineup isn't checked.
 
       - name: Persist state DB to the state branch
         if: always()
