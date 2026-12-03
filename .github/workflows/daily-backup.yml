@@ -40,12 +40,34 @@ jobs:
       - name: Check out ffa
         uses: actions/checkout@v4
 
-      - name: Restore state DB from the state branch
+      # The repo is public, so the state branch holds only ffa.sqlite.gpg, encrypted with the
+      # STATE_ENCRYPTION_KEY secret (it names league mates and their moves). A missing key or a
+      # failed decrypt stops the run: running on empty state would re-send every alert.
+      - name: Fetch the state branch
         uses: actions/checkout@v4
         continue-on-error: true
         with:
           ref: state
-          path: state-data
+          path: state-repo
+
+      - name: Decrypt state DB
+        env:
+          STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p state-data
+          if [ -z "$STATE_ENCRYPTION_KEY" ]; then
+            echo "::error::STATE_ENCRYPTION_KEY secret is not set"; exit 1
+          fi
+          if [ -f state-repo/ffa.sqlite.gpg ]; then
+            printf '%s' "$STATE_ENCRYPTION_KEY" | gpg --batch --quiet --pinentry-mode loopback \
+              --passphrase-fd 0 --decrypt --output state-data/ffa.sqlite.part state-repo/ffa.sqlite.gpg
+            mv state-data/ffa.sqlite.part state-data/ffa.sqlite
+          elif [ -f state-repo/ffa.sqlite ]; then
+            cp state-repo/ffa.sqlite state-data/ffa.sqlite  # unencrypted, from before encryption
+          else
+            echo "No saved state found; starting fresh."
+          fi
 
       - name: Install uv
         uses: astral-sh/setup-uv@v5
@@ -115,12 +137,28 @@ jobs:
             uv run ffa orchestrate --trigger morning $GATE --skip-if-succeeded-today
           fi
 
-      - name: Persist state DB to the state branch
+      - name: Encrypt state DB
+        id: encrypt
         if: always()
+        env:
+          STATE_ENCRYPTION_KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+        run: |
+          set -euo pipefail
+          # Nothing to save (e.g. decryption failed): publish nothing rather than wipe the state.
+          if [ -z "$STATE_ENCRYPTION_KEY" ] || [ ! -f state-data/ffa.sqlite ]; then exit 0; fi
+          mkdir -p state-publish
+          touch state-publish/.nojekyll
+          printf '%s' "$STATE_ENCRYPTION_KEY" | gpg --batch --quiet --pinentry-mode loopback \
+            --passphrase-fd 0 --symmetric --cipher-algo AES256 \
+            --output state-publish/ffa.sqlite.gpg state-data/ffa.sqlite
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Persist state DB to the state branch
+        if: always() && steps.encrypt.outputs.ready == 'true'
         uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./state-data
+          publish_dir: ./state-publish
           publish_branch: state
           keep_files: false
           user_name: "ffa-bot"
